@@ -217,6 +217,147 @@ def _user_local_base(home: Path) -> Path:
     return _user_data_base(home)
 
 
+def default_app_dir() -> Path:
+    """The Gellius app's own folder (its AI Apps settings and agent socket): "Gellius" ("Gellius
+    Data" on Windows) since 0.2.6, before that "Cortive" ("cortive-ai")."""
+    local = _user_local_base(Path.home())
+    if sys.platform == "win32":
+        return _first_existing(local / "Gellius Data", local / "cortive-ai")
+    return _first_existing(local / "Gellius", local / "Cortive")
+
+
+# -- Gellius's Settings › AI Apps ---------------------------------------------------------------
+# The app saves them in agent_access.json in its folder and its MCP server obeys them on every
+# call (the app's agent_tools.rs). This plugin reads the library file itself, so it applies the
+# same rules here: nothing is read while "Let AI apps read my library" is off, and collections,
+# sites and kinds of save the user kept out of AI apps read as if they were never saved.
+
+ACCESS_FILE = "agent_access.json"
+AI_APPS_OFF = ("Gellius isn't sharing the user's library with AI apps right now. To allow it, the user can "
+               "open Gellius, go to Settings › AI Apps and turn on “Let AI apps read my library”. If Settings has no AI Apps section, Gellius needs an "
+               "update first (0.2.6 or later).")
+KINDS = ("web", "screenshots", "clipboard", "documents", "photos", "audio", "other")
+# Every file type Gellius reads as a picture or a recording (agent_tools.rs PHOTO_TYPES, AUDIO_TYPES).
+PHOTO_TYPES = frozenset(("heic", "heif", "jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "tif"))
+AUDIO_TYPES = frozenset(("m4a", "mp3", "wav", "aiff", "aif", "caf", "flac", "aac", "m4b", "ogg"))
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_PDF_FRAGMENT_KEYS = frozenset(("page", "zoom", "view", "toolbar", "navpanes", "nameddest", "search", "pagemode", "t"))
+
+
+def _ends_like_a_file_name(text: str) -> bool:
+    """Ends in a dot and a file ending ("2.pdf", "3.mp3"), not a number ("12.5")."""
+    end = text.rpartition(".")[2] if "." in text else None
+    return (end is not None and 1 <= len(end) <= 5 and all(c.isascii() and c.isalnum() for c in end)
+            and any(c.isascii() and c.isalpha() for c in end))
+
+
+def _without_fragment(address: str) -> str:
+    """A local file's path without a viewer fragment ("#page=3", "#t=12.5"), as the app reads it
+    (safe_open.rs without_fragment). A "#" that is part of the file's own name is kept."""
+    path, sep, fragment = address.rpartition("#")
+    if not sep:
+        return address
+
+    def viewer_pair(pair: str) -> bool:
+        key, eq, value = pair.partition("=")
+        return (bool(eq) and key in _PDF_FRAGMENT_KEYS and "/" not in value and "\\" not in value
+                and not _ends_like_a_file_name(value))
+
+    is_fragment = fragment.startswith(":~:") or (fragment != "" and all(map(viewer_pair, fragment.split("&"))))
+    return path if is_fragment else address
+
+
+def file_extension(path_or_url: str) -> Optional[str]:
+    """A file's type from its path or address, lowercase ("heic"); None without one."""
+    local = path_or_url.startswith(("file://", "/", "\\\\")) or bool(re.match(r"^[A-Za-z]:[\\/]", path_or_url))
+    path = _without_fragment(path_or_url) if local else path_or_url.split("#", 1)[0]
+    name = re.split(r"[/\\]", path)[-1]
+    # ASCII-only lowercasing, as the app's to_ascii_lowercase.
+    return name.rsplit(".", 1)[1].translate(_ASCII_LOWER) if "." in name else None
+
+
+def kind_of(source: str, url: str) -> str:
+    """The kind of save, as Settings › AI Apps names it. A file's kind comes from the file, wherever
+    it was saved from (a watched folder's saves all have the source "watched_folder")."""
+    source, url = source or "", url or ""
+    if source in ("browser_extension", "browser_capture"):
+        return "web"
+    if source == "screenshot_capture":
+        return "screenshots"
+    if source == "clipboard_capture":
+        return "clipboard"
+    if source == "watched_folder" or source.endswith("_import"):
+        file_type = file_extension(url) or (source[:-len("_import")] if source.endswith("_import") else None)
+        if file_type in PHOTO_TYPES:
+            return "photos"
+        if file_type in AUDIO_TYPES:
+            return "audio"
+        return "documents"
+    return "other"
+
+
+def normalize_site(value: str) -> Optional[str]:
+    """"https://www.Bank.com/login" or "bank.com" → "bank.com"; None for what isn't a site name."""
+    s = value.strip().lower()
+    s = s.split("://", 1)[1] if "://" in s else s
+    host = re.split(r"[/?#]", s, maxsplit=1)[0]
+    host = host.rsplit("@", 1)[-1].split(":", 1)[0].rstrip(".")
+    host = host[4:] if host.startswith("www.") else host
+    ok = (host != "" and len(host) <= 253 and not host.startswith(".")
+          and all(ch.isalnum() or ch in "-." for ch in host))
+    return host if ok else None
+
+
+class AiAppsSettings:
+    """What the user allows AI apps to read. Off, with nothing hidden, unless the settings file
+    says otherwise; a file that can't be read, or isn't what the app writes, reads as off."""
+
+    def __init__(self, enabled: bool = False, hidden_collections: tuple = (), hidden_sites: tuple = (),
+                 hidden_kinds: tuple = ()) -> None:
+        self.enabled = enabled
+        self.hidden_collections = list(dict.fromkeys(c for c in hidden_collections if c.strip()))
+        self.hidden_sites = list(dict.fromkeys(filter(None, map(normalize_site, hidden_sites))))
+        self.hidden_kinds = list(dict.fromkeys(k for k in hidden_kinds if k in KINDS))
+
+    @classmethod
+    def parse(cls, text: str) -> "AiAppsSettings":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return cls()
+        if not isinstance(data, dict):
+            return cls()
+        enabled = data.get("enabled", False)
+        lists = [data.get(key, []) for key in ("hiddenCollections", "hiddenSites", "hiddenKinds")]
+        if not isinstance(enabled, bool) or not all(
+                isinstance(v, list) and all(isinstance(x, str) for x in v) for v in lists):
+            return cls()  # the app refuses such a file too (and then reads as off)
+        return cls(enabled, *lists)
+
+    @classmethod
+    def load(cls, path: Path) -> "AiAppsSettings":
+        try:
+            return cls.parse(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            return cls()
+
+    def key(self) -> tuple:
+        return (self.enabled, tuple(self.hidden_collections), tuple(self.hidden_sites), tuple(self.hidden_kinds))
+
+    def site_hidden(self, domain: str) -> bool:
+        domain = (domain or "").strip().rstrip(".").lower()
+        domain = domain[4:] if domain.startswith("www.") else domain
+        return domain != "" and any(domain == s or domain.endswith("." + s) for s in self.hidden_sites)
+
+    def kept_out(self, source: Any, url: Any, domain: Any) -> bool:
+        """Whether a save is kept out by its site or its kind (collections are checked in SQL)."""
+        return self.site_hidden(str(domain or "")) or kind_of(str(source or ""), str(url or "")) in self.hidden_kinds
+
+
+def _sql_text(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
 def default_db_path() -> Path:
     """Where the Gellius desktop app keeps its library on this OS. Gellius 0.2.6 renames
     cortive-ai/cortive.db to "Gellius Library/gellius.db" on its first start; a library it
@@ -665,6 +806,7 @@ class GelliusMemoryProvider(MemoryProvider):
         self._shared_chat = False
         self._auto_recall = True
         self._reason = ""
+        self._call = threading.local()  # the AI Apps settings of the call in progress on this thread
 
     # -- identity / availability ------------------------------------------------
 
@@ -684,6 +826,42 @@ class GelliusMemoryProvider(MemoryProvider):
             if isinstance(configured, str) and configured.strip():
                 return Path(configured.strip()).expanduser()
         return default_db_path()
+
+    def _access_path(self) -> Path:
+        """Gellius's AI Apps settings: beside the library when the app keeps everything in one folder
+        (CORTIVE_DATA_DIR, test copies), else in the app's own folder."""
+        db = self._db_path or self._resolve_db_path()
+        beside = db.parent / ACCESS_FILE
+        return beside if beside.is_file() else default_app_dir() / ACCESS_FILE
+
+    def _access(self) -> AiAppsSettings:
+        """The settings for the call in progress, read once per call (so one call sees one set of
+        rules), or read now outside a call. Read again on every call: a change in Settings applies
+        to the next one, as it does for the app's own MCP server."""
+        return getattr(self._call, "access", None) or AiAppsSettings.load(self._access_path())
+
+    def _begin_call(self) -> AiAppsSettings:
+        self._call.access = AiAppsSettings.load(self._access_path())
+        return self._call.access
+
+    def _end_call(self) -> None:
+        self._call.access = None
+
+    def _kept_out_sql(self, conn: sqlite3.Connection, alias: str) -> str:
+        """" AND ..." leaving out what the user kept out of AI apps, for captures aliased `alias`."""
+        access = self._access()
+        sql = ""
+        if access.hidden_collections:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='capture_collections'").fetchone()
+            if has_table:
+                ids = ",".join(map(_sql_text, access.hidden_collections))
+                sql += (f" AND {alias}.id NOT IN (SELECT capture_id FROM capture_collections "
+                        f"WHERE collection_id IN ({ids}))")
+        if access.hidden_sites or access.hidden_kinds:
+            conn.create_function("gellius_kept_out", 3, access.kept_out, deterministic=True)
+            sql += f" AND NOT gellius_kept_out({alias}.source, {alias}.url, {alias}.domain)"
+        return sql
 
     def _socket_path(self) -> Path:
         if self._explicit_socket:
@@ -866,17 +1044,22 @@ class GelliusMemoryProvider(MemoryProvider):
         block, hits = "", 0
         try:
             if self._auto_recall and not is_trivial_prompt(query):
+                access = self._begin_call()
                 with self._lock:
                     cached = self._prefetch_cache.get(session_id)
-                if cached and cached[0] == query:
+                if not access.enabled:
+                    pass  # Settings › AI Apps is off: no recall (the tools say why when the agent asks)
+                elif cached and cached[0] == (query, access.key()):
                     block, hits = cached[1], cached[2]
                 else:
                     block, hits = self._build_recall(query)
                     with self._lock:
-                        self._prefetch_cache[session_id] = (query, block, hits)
+                        self._prefetch_cache[session_id] = ((query, access.key()), block, hits)
         except Exception as exc:  # never break a turn over recall
             logger.debug("Gellius prefetch failed: %s", exc)
             block, hits = "", 0
+        finally:
+            self._end_call()
         with self._lock:
             self._last_recall_count = hits if block else None
         return block
@@ -888,12 +1071,17 @@ class GelliusMemoryProvider(MemoryProvider):
 
         def _work() -> None:
             try:
+                access = self._begin_call()
+                if not access.enabled:
+                    return
                 block, hits = self._build_recall(query)
             except Exception as exc:
                 logger.debug("Gellius background recall failed: %s", exc)
                 return
+            finally:
+                self._end_call()
             with self._lock:
-                self._prefetch_cache[session_id] = (query, block, hits)
+                self._prefetch_cache[session_id] = ((query, access.key()), block, hits)
 
         spawn_context_thread(_work, name="gellius-prefetch").start()
 
@@ -962,6 +1150,8 @@ class GelliusMemoryProvider(MemoryProvider):
                                    "chats with `hermes memory setup`.")
             if not isinstance(args, dict):
                 args = {}
+            if not self._begin_call().enabled:
+                return _tool_error(AI_APPS_OFF)
             if tool_name == "gellius_search":
                 return self._tool_search(args)
             if tool_name == "gellius_get":
@@ -980,6 +1170,8 @@ class GelliusMemoryProvider(MemoryProvider):
         except Exception as exc:  # a tool must always answer with JSON
             logger.exception("gellius tool %s failed", tool_name)
             return _tool_error(f"Unexpected error: {type(exc).__name__}")
+        finally:
+            self._end_call()
 
     def _tool_search(self, args: dict[str, Any]) -> str:
         query = args.get("query")
@@ -1051,8 +1243,9 @@ class GelliusMemoryProvider(MemoryProvider):
         with closing(self._open(BUSY_TIMEOUT_MS)) as conn:
             row = conn.execute(
                 f"SELECT id, title, content, url, domain, source, tags, timestamp, {note_col}, "
-                "length(screenshot_blob) AS shot_bytes FROM captures "
-                "WHERE id = ? AND COALESCE(is_encrypted, 0) = 0" + self._not_deleted_sql("captures.id"),
+                "length(screenshot_blob) AS shot_bytes FROM captures c "
+                "WHERE id = ? AND COALESCE(is_encrypted, 0) = 0" + self._not_deleted_sql("c.id")
+                + self._kept_out_sql(conn, "c"),
                 (capture_id,),
             ).fetchone()
             if row is None:
@@ -1092,8 +1285,8 @@ class GelliusMemoryProvider(MemoryProvider):
     def _tool_collections(self, args: dict[str, Any]) -> str:
         wanted = args.get("collection")
         wanted = wanted.strip() if isinstance(wanted, str) and wanted.strip() else None
-        readable = "COALESCE(c.is_encrypted, 0) = 0" + self._not_deleted_sql("c.id")
         with closing(self._open(BUSY_TIMEOUT_MS)) as conn:
+            readable = "COALESCE(c.is_encrypted, 0) = 0" + self._not_deleted_sql("c.id") + self._kept_out_sql(conn, "c")
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             has_groups = {"collections", "capture_collections"} <= tables
             if wanted is not None:
@@ -1155,9 +1348,11 @@ class GelliusMemoryProvider(MemoryProvider):
     def _collection_members(self, conn: sqlite3.Connection, wanted: str, readable: str, has_groups: bool) -> str:
         if not has_groups:
             return _tool_error("This Gellius library has no collections yet.")
-        col = conn.execute("SELECT id, name FROM collections WHERE id = ?", (wanted,)).fetchone() or \
-            conn.execute("SELECT id, name FROM collections WHERE name = ? COLLATE NOCASE "
-                         "ORDER BY member_count DESC LIMIT 1", (wanted,)).fetchone()
+        # A collection kept out of AI apps reads like one that doesn't exist.
+        shown = "".join(f" AND id != {_sql_text(c)}" for c in self._access().hidden_collections)
+        col = conn.execute("SELECT id, name FROM collections WHERE id = ?" + shown, (wanted,)).fetchone() or \
+            conn.execute("SELECT id, name FROM collections WHERE name = ? COLLATE NOCASE" + shown +
+                         " ORDER BY member_count DESC LIMIT 1", (wanted,)).fetchone()
         if col is None:
             return _tool_error(f"No collection named {wanted!r}. Call gellius_collections without arguments "
                                "to see the collection names.")
@@ -1196,7 +1391,7 @@ class GelliusMemoryProvider(MemoryProvider):
 
     def _filters(self, conn: sqlite3.Connection, source: Optional[str], since_days: Optional[int],
                  info: Optional[dict[str, Any]], dates: tuple = (None, None)) -> tuple[list[str], list[Any]]:
-        filters, params = ["COALESCE(c.is_encrypted, 0) = 0"], []
+        filters, params = ["COALESCE(c.is_encrypted, 0) = 0" + self._kept_out_sql(conn, "c")], []
         if dates[0]:
             filters.append("c.timestamp >= ?")
             params.append(dates[0])
@@ -1496,7 +1691,8 @@ class GelliusMemoryProvider(MemoryProvider):
 
     def _count(self, conn: sqlite3.Connection) -> int:
         return conn.execute(
-            "SELECT count(*) FROM captures WHERE COALESCE(is_encrypted, 0) = 0" + self._not_deleted_sql("captures.id")
+            "SELECT count(*) FROM captures c WHERE COALESCE(is_encrypted, 0) = 0" + self._not_deleted_sql("c.id")
+            + self._kept_out_sql(conn, "c")
         ).fetchone()[0]
 
 
@@ -1658,11 +1854,8 @@ def default_socket_path() -> Path:
     """Where the running Gellius app listens for agent searches (see the app's agent_socket.rs):
     in its app folder, "Gellius" ("Gellius Data" on Windows) since 0.2.6, before that "Cortive"
     ("cortive-ai")."""
-    local = _user_local_base(Path.home())
-    if sys.platform == "win32":
-        # On Windows: the file holding the app's pipe name (readable only by this account).
-        return _first_existing(local / "Gellius Data", local / "cortive-ai") / "agent" / "search.pipe"
-    return _first_existing(local / "Gellius", local / "Cortive") / "agent" / "search.sock"
+    # On Windows: the file holding the app's pipe name (readable only by this account).
+    return default_app_dir() / "agent" / ("search.pipe" if sys.platform == "win32" else "search.sock")
 
 
 def app_search(path: Path, query: str, limit: int, timeout: float,

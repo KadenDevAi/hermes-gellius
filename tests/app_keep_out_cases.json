@@ -1,0 +1,392 @@
+{
+ "about": "Keep Out rules as the Gellius app applies them, copied from the app's own tests so this plugin can't drift from them quietly. Each case cites the app file (under apps/desktop/src-tauri/) and line. When the app's rules change, update these cases from its tests.",
+ "app_repo": "KadenDevAi/cortive-AI",
+ "app_branch": "cortive-v2",
+ "app_commit": "37a5b68",
+ "kind_of": [
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Pictures/Party #3.jpg",
+   "kind": "photos",
+   "from_app": "src/agent_tools.rs:1118 a_hash_in_a_file_name_keeps_its_kind_for_keep_out"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Call #2.m4a",
+   "kind": "audio",
+   "from_app": "src/agent_tools.rs:1119 a_hash_in_a_file_name_keeps_its_kind_for_keep_out"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Invoice #4521.eml",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1120 a_hash_in_a_file_name_keeps_its_kind_for_keep_out"
+  },
+  {
+   "source": "heic_import",
+   "url": "file:///Users/me/IMG_1.HEIC",
+   "kind": "photos",
+   "from_app": "src/agent_tools.rs:1125 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Pictures/IMG_1.heic",
+   "kind": "photos",
+   "from_app": "src/agent_tools.rs:1126 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Voice/Memo.m4a",
+   "kind": "audio",
+   "from_app": "src/agent_tools.rs:1127 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Notes/Plan.md",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1128 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "m4a_import",
+   "url": "",
+   "kind": "audio",
+   "from_app": "src/agent_tools.rs:1129 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "pdf_import",
+   "url": "file:///Users/me/Report.pdf",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1130 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Budget.xlsx",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1132 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Plan.ODS",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1132 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/export.csv",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1132 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/table.tsv",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1132 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "csv_import",
+   "url": "file:///Users/me/export.csv",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1135 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Lease renewal.eml",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1137 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Quote.MSG",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1137 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Q3 review.pptx",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1137 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Old talk.PPT",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1137 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Talk.ODP",
+   "kind": "documents",
+   "from_app": "src/agent_tools.rs:1137 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "browser_extension",
+   "url": "https://example.com/photo.jpg",
+   "kind": "web",
+   "from_app": "src/agent_tools.rs:1140 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "something_new",
+   "url": "file:///Users/me/a.png",
+   "kind": "other",
+   "from_app": "src/agent_tools.rs:1141 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Pictures/Beach.HEIC",
+   "kind": "photos",
+   "from_app": "tests/agent_tools.rs:260 photos_and_recordings_are_hidden_however_they_came_in"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Voice/Doctor visit.m4a",
+   "kind": "audio",
+   "from_app": "tests/agent_tools.rs:261 photos_and_recordings_are_hidden_however_they_came_in"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Notes/Plan.md",
+   "kind": "documents",
+   "from_app": "tests/agent_tools.rs:262 photos_and_recordings_are_hidden_however_they_came_in"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Notes/Minutes.PDF",
+   "kind": "documents",
+   "from_app": "tests/agent_tools.rs:263 photos_and_recordings_are_hidden_however_they_came_in"
+  },
+  {
+   "source": "bmp_import",
+   "url": "file:///Users/me/Pictures/Old scan.bmp",
+   "kind": "photos",
+   "from_app": "tests/agent_tools.rs:264 photos_and_recordings_are_hidden_however_they_came_in"
+  },
+  {
+   "source": "aiff_import",
+   "url": "file:///Users/me/Voice/Demo.aiff",
+   "kind": "audio",
+   "from_app": "tests/agent_tools.rs:265 photos_and_recordings_are_hidden_however_they_came_in"
+  },
+  {
+   "source": "caf_import",
+   "url": "file:///Users/me/Voice/Note.caf",
+   "kind": "audio",
+   "from_app": "tests/agent_tools.rs:266 photos_and_recordings_are_hidden_however_they_came_in"
+  },
+  {
+   "source": "m4b_import",
+   "url": "file:///Users/me/Books/Story.m4b",
+   "kind": "audio",
+   "from_app": "tests/agent_tools.rs:267 photos_and_recordings_are_hidden_however_they_came_in"
+  },
+  {
+   "source": "pdf_import",
+   "url": "file:///Users/me/Notes/Report.pdf",
+   "kind": "documents",
+   "from_app": "tests/agent_tools.rs:268 photos_and_recordings_are_hidden_however_they_came_in"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///a/Talk.m4a#t=12.5",
+   "kind": "audio",
+   "from_app": "src/safe_open.rs:355 only_a_fragment_a_viewer_adds_is_cut_from_an_address + kind_of"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///a/Party #3.jpg",
+   "kind": "photos",
+   "from_app": "src/safe_open.rs:359 only_a_fragment_a_viewer_adds_is_cut_from_an_address + kind_of"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///Users/me/Party #3.jpg",
+   "kind": "photos",
+   "from_app": "src/embeddings.rs:470 recognizes_pdfs_and_local_images + kind_of"
+  },
+  {
+   "source": "watched_folder",
+   "url": "/Users/me/Party #3.m4a",
+   "kind": "audio",
+   "from_app": "src/embeddings.rs:468 recognizes_pdfs_and_local_images + kind_of"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file://C:\\Users\\me\\Pictures\\cat.JPG",
+   "kind": "photos",
+   "from_app": "src/embeddings.rs:474 recognizes_pdfs_and_local_images + kind_of"
+  },
+  {
+   "source": "watched_folder",
+   "url": "C:\\Users\\me\\Pictures\\cat.png",
+   "kind": "photos",
+   "from_app": "src/embeddings.rs:475 recognizes_pdfs_and_local_images + kind_of"
+  },
+  {
+   "source": "watched_folder",
+   "url": "\\\\?\\C:\\Users\\me\\Pictures\\IMG_0042.HEIC",
+   "kind": "photos",
+   "from_app": "src/embeddings.rs:476 recognizes_pdfs_and_local_images + kind_of"
+  },
+  {
+   "source": "watched_folder",
+   "url": "\\\\nas\\photos\\cat.webp",
+   "kind": "photos",
+   "from_app": "src/embeddings.rs:477 recognizes_pdfs_and_local_images + kind_of"
+  },
+  {
+   "source": "watched_folder",
+   "url": "C:\\Users\\me\\notes.md",
+   "kind": "documents",
+   "from_app": "src/embeddings.rs:478 recognizes_pdfs_and_local_images + kind_of"
+  },
+  {
+   "source": "watched_folder",
+   "url": "file:///p/Invoice #7.pdf#page=2",
+   "kind": "documents",
+   "from_app": "src/embeddings.rs:471 recognizes_pdfs_and_local_images + kind_of"
+  }
+ ],
+ "without_fragment": [
+  {
+   "given": "file:///a/Report.pdf#page=3",
+   "want": "file:///a/Report.pdf",
+   "from_app": "src/safe_open.rs:352 only_a_fragment_a_viewer_adds_is_cut_from_an_address"
+  },
+  {
+   "given": "file:///a/Report.pdf#page=3&zoom=100",
+   "want": "file:///a/Report.pdf",
+   "from_app": "src/safe_open.rs:352 only_a_fragment_a_viewer_adds_is_cut_from_an_address"
+  },
+  {
+   "given": "file:///a/Talk.m4a#t=12.5",
+   "want": "file:///a/Talk.m4a",
+   "from_app": "src/safe_open.rs:352 only_a_fragment_a_viewer_adds_is_cut_from_an_address"
+  },
+  {
+   "given": "file:///a/Page.html#:~:text=rent",
+   "want": "file:///a/Page.html",
+   "from_app": "src/safe_open.rs:352 only_a_fragment_a_viewer_adds_is_cut_from_an_address"
+  },
+  {
+   "given": "file:///a/Invoice #4521.eml#page=1",
+   "want": "file:///a/Invoice #4521.eml",
+   "from_app": "src/safe_open.rs:352 only_a_fragment_a_viewer_adds_is_cut_from_an_address"
+  },
+  {
+   "given": "file:///a/Invoice #4521.eml",
+   "want": "file:///a/Invoice #4521.eml",
+   "from_app": "src/safe_open.rs:352 only_a_fragment_a_viewer_adds_is_cut_from_an_address"
+  },
+  {
+   "given": "file:///a/Party #3.jpg",
+   "want": "file:///a/Party #3.jpg",
+   "from_app": "src/safe_open.rs:352 only_a_fragment_a_viewer_adds_is_cut_from_an_address"
+  },
+  {
+   "given": "file:///a/Notes #page=2.txt",
+   "want": "file:///a/Notes #page=2.txt",
+   "from_app": "src/safe_open.rs:352 only_a_fragment_a_viewer_adds_is_cut_from_an_address"
+  },
+  {
+   "given": "file:///a/C# notes.md",
+   "want": "file:///a/C# notes.md",
+   "from_app": "src/safe_open.rs:352 only_a_fragment_a_viewer_adds_is_cut_from_an_address"
+  },
+  {
+   "given": "file:///a/b.pdf#",
+   "want": "file:///a/b.pdf#",
+   "from_app": "src/safe_open.rs:352 only_a_fragment_a_viewer_adds_is_cut_from_an_address"
+  }
+ ],
+ "file_extension": [
+  {
+   "given": "file:///a.b/c",
+   "want": null,
+   "from_app": "src/embeddings.rs:465 recognizes_pdfs_and_local_images"
+  },
+  {
+   "given": "file:///p/Your order #112-3456 has shipped.eml",
+   "want": "eml",
+   "from_app": "src/embeddings.rs:467 recognizes_pdfs_and_local_images"
+  },
+  {
+   "given": "/Users/me/Party #3.m4a",
+   "want": "m4a",
+   "from_app": "src/embeddings.rs:468 recognizes_pdfs_and_local_images"
+  },
+  {
+   "given": "C:\\a.b\\c",
+   "want": null,
+   "from_app": "src/embeddings.rs:481 recognizes_pdfs_and_local_images"
+  }
+ ],
+ "normalize_site": [
+  {
+   "given": "HTTPS://user@Sub.Bank.com:443/x?y",
+   "want": "sub.bank.com",
+   "from_app": "src/agent_tools.rs:1142 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "given": "  ",
+   "want": null,
+   "from_app": "src/agent_tools.rs:1143 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "given": "not a site",
+   "want": null,
+   "from_app": "src/agent_tools.rs:1144 kinds_and_sites_are_named_plainly"
+  },
+  {
+   "given": "https://www.MyBank.com/login",
+   "want": "mybank.com",
+   "from_app": "tests/agent_tools.rs:120 hidden_collections_sites_and_kinds_are_left_out_everywhere"
+  }
+ ],
+ "site_hidden": [
+  {
+   "hidden_sites": [
+    "https://www.MyBank.com/login"
+   ],
+   "domain": "app.mybank.com",
+   "hidden": true,
+   "from_app": "tests/agent_tools.rs:141 hidden_collections_sites_and_kinds_are_left_out_everywhere"
+  },
+  {
+   "hidden_sites": [
+    "https://www.MyBank.com/login"
+   ],
+   "domain": "mybank.com",
+   "hidden": true,
+   "from_app": "tests/agent_tools.rs:120 hidden_collections_sites_and_kinds_are_left_out_everywhere"
+  },
+  {
+   "hidden_sites": [
+    "https://www.MyBank.com/login"
+   ],
+   "domain": "notmybank.com",
+   "hidden": false,
+   "from_app": "src/agent_tools.rs:102 site_hidden: domain == site or ends with .site"
+  }
+ ],
+ "settings": [
+  {
+   "text": "",
+   "enabled": false,
+   "hidden_kinds": [],
+   "from_app": "tests/agent_tools.rs:102 nothing_is_answered_until_the_user_turns_it_on"
+  },
+  {
+   "text": "{not json",
+   "enabled": false,
+   "hidden_kinds": [],
+   "from_app": "tests/agent_tools.rs:103 nothing_is_answered_until_the_user_turns_it_on"
+  },
+  {
+   "text": "{\"enabled\":true,\"hiddenKinds\":[\"photos\",\"nonsense\"]}",
+   "enabled": true,
+   "hidden_kinds": [
+    "photos"
+   ],
+   "from_app": "src/agent_tools.rs:1145 kinds_and_sites_are_named_plainly"
+  }
+ ]
+}
