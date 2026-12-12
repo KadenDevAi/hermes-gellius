@@ -1407,14 +1407,49 @@ class AiAppsSettingsTests(ProviderTestCase):
         self.allow(False)
         self.assert_off(p)
 
-    def test_no_settings_or_unreadable_settings_count_as_off(self):
+    def test_settings_that_are_missing_damaged_or_odd_read_as_off_never_as_on_with_nothing_hidden(self):
+        # Fail closed: anything but a file the app itself would accept means off. Lenient reading
+        # would be worse than off: "enabled" with a damaged Keep Out list would show kept-out saves.
         p = self.provider()
-        (self.tmp / "agent_access.json").unlink()
+        settings = self.tmp / "agent_access.json"
+        settings.unlink()
+        self.assert_off(p)  # never set (and none in the app folder either)
+        for text in ["", "   ", "{not json", "[]", "null", "true", '"enabled"',
+                     '{"enabled": true, "hiddenCollections": ["col-gar',  # cut off mid-write
+                     '{"enabled": tr',
+                     "\ufeff" + '{"enabled": true}',  # a byte-order mark: the app refuses it too
+                     '{"enabled": "yes"}', '{"enabled": 1}', '{"enabled": null}',
+                     '{"enabled": true, "hiddenCollections": "col-garden"}',
+                     '{"enabled": true, "hiddenCollections": null}',
+                     '{"enabled": true, "hiddenSites": [1]}',
+                     '{"enabled": true, "hiddenSites": {"bank.com": true}}',
+                     '{"enabled": true, "hiddenKinds": "photos"}',
+                     '{"enabled": true, "hiddenKinds": [null]}']:
+            with self.subTest(text=text):
+                settings.write_text(text, encoding="utf-8")
+                self.assertFalse(plugin.AiAppsSettings.load(settings).enabled)
+                self.assert_off(p)
+        settings.write_bytes(b'{"enabled": true, "hiddenSites": ["\xff\xfe"]}')  # not UTF-8
         self.assert_off(p)
-        (self.tmp / "agent_access.json").write_text("{not json", encoding="utf-8")
+        # Fields the app doesn't know are ignored, as the app ignores them; missing lists are empty.
+        settings.write_text('{"enabled": true, "somethingNew": 1}', encoding="utf-8")
+        self.assertIn("tagged-1", self.ids(p, query="tomato"))
+
+    def test_a_settings_file_that_cant_be_opened_reads_as_off(self):
+        p = self.provider()
+        settings = self.tmp / "agent_access.json"
+        settings.unlink()
+        settings.mkdir()  # a folder in its place
         self.assert_off(p)
-        (self.tmp / "agent_access.json").write_text('{"enabled": "yes"}', encoding="utf-8")
-        self.assert_off(p)
+        settings.rmdir()
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("no unreadable files for this account here")
+        settings.write_text('{"enabled": true}', encoding="utf-8")
+        settings.chmod(0)
+        try:
+            self.assert_off(p)
+        finally:
+            settings.chmod(0o600)  # so the test folder can be removed
 
     def test_the_app_folder_settings_are_used_when_none_are_beside_the_library(self):
         app_dir = self.tmp / "app-dir"
@@ -1516,6 +1551,124 @@ class AiAppsSettingsTests(ProviderTestCase):
         self.assertTrue(access.site_hidden("WWW.BANK.COM."))
         self.assertFalse(access.site_hidden("notbank.com"))
         self.assertFalse(access.site_hidden(""))
+
+
+class AppKeepOutCasesTests(unittest.TestCase):
+    """The plugin re-implements the app's Keep Out rules, so a difference would quietly show a
+    kept-out kind or site to Hermes. tests/app_keep_out_cases.json holds the app's own test cases
+    (each cites the app file and line it came from); the plugin must give the app's answer for
+    every one. Longer term the app should be the only judge (see the README's limitations)."""
+
+    CASES = json.loads((ROOT / "tests" / "app_keep_out_cases.json").read_text(encoding="utf-8"))
+
+    def test_kinds(self):
+        for case in self.CASES["kind_of"]:
+            with self.subTest(**case):
+                self.assertEqual(case["kind"], plugin.kind_of(case["source"], case["url"]))
+
+    def test_fragments_and_file_types(self):
+        for case in self.CASES["without_fragment"]:
+            with self.subTest(**case):
+                self.assertEqual(case["want"], plugin._without_fragment(case["given"]))
+        for case in self.CASES["file_extension"]:
+            with self.subTest(**case):
+                self.assertEqual(case["want"], plugin.file_extension(case["given"]))
+
+    def test_sites(self):
+        for case in self.CASES["normalize_site"]:
+            with self.subTest(**case):
+                self.assertEqual(case["want"], plugin.normalize_site(case["given"]))
+        for case in self.CASES["site_hidden"]:
+            with self.subTest(**case):
+                access = plugin.AiAppsSettings(True, hidden_sites=case["hidden_sites"])
+                self.assertEqual(case["hidden"], access.site_hidden(case["domain"]))
+
+    def test_settings(self):
+        for case in self.CASES["settings"]:
+            with self.subTest(**case):
+                access = plugin.AiAppsSettings.parse(case["text"])
+                self.assertEqual(case["enabled"], access.enabled)
+                self.assertEqual(case["hidden_kinds"], access.hidden_kinds)
+
+    def test_every_case_cites_the_app(self):
+        for section in ("kind_of", "without_fragment", "file_extension", "normalize_site", "site_hidden", "settings"):
+            self.assertTrue(self.CASES[section], section)
+            for case in self.CASES[section]:
+                self.assertRegex(case["from_app"], r"^(src|tests)/[a-z_]+\.rs:\d+ ", case)
+
+
+class DefaultLibraryGuardTests(unittest.TestCase):
+    """Gellius 0.2.6 moved the library from cortive-ai/cortive.db to "Gellius Library/gellius.db".
+    The pre-rename plugin (cortive 0.1.0) kept looking in cortive-ai, so its guard learned no
+    secrets and hid none from other tools' output. Through the real entry point (register), with
+    no db_path or environment override, the guard must find the library where Gellius keeps it."""
+
+    WIFI = "Tr0ub4dor-" "Kettle42"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        hermes_home = self.home / "hermes-home"
+        hermes_home.mkdir()
+        env = {k: v for k, v in os.environ.items() if k not in (*plugin.ENV_DB_PATH, "APPDATA", "XDG_DATA_HOME")}
+        for patcher in (unittest.mock.patch.object(plugin.Path, "home", lambda: self.home),
+                        unittest.mock.patch.dict(os.environ, env, clear=True),
+                        unittest.mock.patch.object(plugin.GelliusMemoryProvider, "_active_hermes_home",
+                                                   staticmethod(lambda: hermes_home))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def library_with_a_password(self, path):
+        make_fixture.build(path)
+        conn = sqlite3.connect(path)
+        conn.execute("INSERT INTO captures (id,title,content,url,domain,source,tags,timestamp,content_hash) "
+                     "VALUES ('wifi','Home wifi',?,'','','clipboard_capture','[]','2026-11-02T00:00:00+00:00','hw')",
+                     ("Wifi password: " + self.WIFI,))
+        conn.commit()
+        conn.close()
+        return path
+
+    def registered_guard(self):
+        hooks = {}
+
+        class Ctx:
+            def register_memory_provider(self, provider):
+                pass
+
+            def register_hook(self, name, callback, **kw):
+                hooks[name] = callback
+
+        plugin.register(Ctx())
+        return hooks
+
+    def assert_guarded(self, library):
+        hooks = self.registered_guard()
+        out = hooks["transform_tool_result"](tool_name="terminal", result=f"wifi|{self.WIFI}")
+        self.assertIsNotNone(out, "the guard found no secrets: it isn't reading " + str(library))
+        self.assertNotIn("Kettle42", out)
+        blocked = hooks["pre_tool_call"](tool_name="terminal", args={"command": f"sqlite3 '{library}' .dump"})
+        self.assertEqual("block", (blocked or {}).get("action"))
+
+    def test_a_mac_library_in_gellius_library_is_guarded(self):
+        with unittest.mock.patch.object(plugin.sys, "platform", "darwin"):
+            folder = self.home / "Library" / "Application Support" / "Gellius Library"
+            folder.mkdir(parents=True)
+            self.assert_guarded(self.library_with_a_password(folder / "gellius.db"))
+
+    def test_a_windows_library_in_gellius_library_is_guarded(self):
+        roaming = self.home / "AppData" / "Roaming"
+        with unittest.mock.patch.object(plugin.sys, "platform", "win32"), \
+             unittest.mock.patch.dict(os.environ, {"APPDATA": str(roaming)}):
+            (roaming / "Gellius Library").mkdir(parents=True)
+            self.assert_guarded(self.library_with_a_password(roaming / "Gellius Library" / "gellius.db"))
+
+    def test_a_library_gellius_hasnt_moved_yet_is_still_guarded(self):
+        # Gellius uses a library it couldn't rename where it is (paths.rs pick), so the plugin does too.
+        with unittest.mock.patch.object(plugin.sys, "platform", "darwin"):
+            folder = self.home / "Library" / "Application Support" / "cortive-ai"
+            folder.mkdir(parents=True)
+            self.assert_guarded(self.library_with_a_password(folder / "cortive.db"))
 
 
 if __name__ == "__main__":

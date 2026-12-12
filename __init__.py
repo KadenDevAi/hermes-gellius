@@ -240,19 +240,30 @@ KINDS = ("web", "screenshots", "clipboard", "documents", "photos", "audio", "oth
 # Every file type Gellius reads as a picture or a recording (agent_tools.rs PHOTO_TYPES, AUDIO_TYPES).
 PHOTO_TYPES = frozenset(("heic", "heif", "jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "tif"))
 AUDIO_TYPES = frozenset(("m4a", "mp3", "wav", "aiff", "aif", "caf", "flac", "aac", "m4b", "ogg"))
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _PDF_FRAGMENT_KEYS = frozenset(("page", "zoom", "view", "toolbar", "navpanes", "nameddest", "search", "pagemode", "t"))
 
 
+def _ends_like_a_file_name(text: str) -> bool:
+    """Ends in a dot and a file ending ("2.pdf", "3.mp3"), not a number ("12.5")."""
+    end = text.rpartition(".")[2] if "." in text else None
+    return (end is not None and 1 <= len(end) <= 5 and all(c.isascii() and c.isalnum() for c in end)
+            and any(c.isascii() and c.isalpha() for c in end))
+
+
 def _without_fragment(address: str) -> str:
-    """A local file's path without a viewer fragment ("#page=3"), as the app reads it. A "#" that
-    could be part of the file's own name is kept."""
+    """A local file's path without a viewer fragment ("#page=3", "#t=12.5"), as the app reads it
+    (safe_open.rs without_fragment). A "#" that is part of the file's own name is kept."""
     path, sep, fragment = address.rpartition("#")
     if not sep:
         return address
-    pairs = fragment.split("&")
-    is_fragment = fragment.startswith(":~:") or (fragment != "" and all(
-        "=" in pair and pair.split("=", 1)[0] in _PDF_FRAGMENT_KEYS
-        and not any(ch in pair.split("=", 1)[1] for ch in "/\\.") for pair in pairs))
+
+    def viewer_pair(pair: str) -> bool:
+        key, eq, value = pair.partition("=")
+        return (bool(eq) and key in _PDF_FRAGMENT_KEYS and "/" not in value and "\\" not in value
+                and not _ends_like_a_file_name(value))
+
+    is_fragment = fragment.startswith(":~:") or (fragment != "" and all(map(viewer_pair, fragment.split("&"))))
     return path if is_fragment else address
 
 
@@ -261,7 +272,8 @@ def file_extension(path_or_url: str) -> Optional[str]:
     local = path_or_url.startswith(("file://", "/", "\\\\")) or bool(re.match(r"^[A-Za-z]:[\\/]", path_or_url))
     path = _without_fragment(path_or_url) if local else path_or_url.split("#", 1)[0]
     name = re.split(r"[/\\]", path)[-1]
-    return name.rsplit(".", 1)[1].lower() if "." in name else None
+    # ASCII-only lowercasing, as the app's to_ascii_lowercase.
+    return name.rsplit(".", 1)[1].translate(_ASCII_LOWER) if "." in name else None
 
 
 def kind_of(source: str, url: str) -> str:

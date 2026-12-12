@@ -83,6 +83,8 @@ Gellius's **Settings › AI Apps** rule Hermes the same way they rule the AI app
 
 Not yet: Hermes's reads don't appear in Gellius's **What AI Apps Read** list, which today lists only the AI apps connected in Settings.
 
+Anything but a settings file Gellius itself would accept (missing, unreadable, cut off mid-write, a field of the wrong type) counts as off, never as "on with nothing kept out". The plugin applies Keep Out with its own copy of the app's rules (what kind a save is, how sites match), checked against the app's own test cases in `tests/app_keep_out_cases.json`. A later version will ask the Gellius app instead, so the app is the only judge.
+
 ### Passwords and keys are hidden from the model
 
 Clipboard captures can hold passwords and API keys. Before anything leaves the plugin (text, titles and links alike), things that look like credentials are replaced with `[hidden: looks like a password or key]`: OpenAI, Anthropic, Stripe, GitHub, AWS, Google and Slack keys, login tokens, private key files, labelled values the way people write them (`password: …`, `wifi pw - …`, `Password` with the value on the next line, `"password": "…"`, `PIN: …`, `wifi key: …`, `login: user / …`, passphrases, and `Passwort`, `mot de passe`, `contraseña`), and card numbers that pass the Luhn check. Placeholders, code and prose ("the password field is required") are left alone. Secrets are hidden across the whole capture before any part of it is shown, so a search excerpt or a `gellius_get` offset can't start just after the label and show the value. A search that matches a capture only through a hidden value leaves that capture out, so search can't confirm a guessed password. Open the capture in Gellius to see the original.
