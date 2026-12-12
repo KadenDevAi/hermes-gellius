@@ -33,6 +33,8 @@ hermes plugins install KadenDevAi/hermes-gellius
 hermes config set memory.provider gellius
 ```
 
+Then, in Gellius, open **Settings › AI Apps** and turn on **Let AI apps read my library** (it's off until you do). Hermes obeys the same switch as every other AI app.
+
 ![Hermes answering from Gellius](docs/recall.png)
 
 Start a new chat. The system prompt now says `Gellius knowledge base active: N captures`, and replies that used your library show `🧠 Gellius — recalled N memories`.
@@ -51,13 +53,13 @@ hermes plugins install KadenDevAi/hermes-gellius
 hermes config set memory.provider gellius
 ```
 
-A `db_path` you set for the old plugin is still used. If Hermes runs as a gateway (Telegram, Discord…), restart it afterwards with `hermes gateway restart` so chats pick up the new plugin. The agent's tools are now called `gellius_search`, `gellius_get` and `gellius_collections`.
+Then turn on **Let AI apps read my library** in Gellius's Settings › AI Apps, if it isn't on yet. A `db_path` you set for the old plugin is still used. If Hermes runs as a gateway (Telegram, Discord…), restart it afterwards with `hermes gateway restart` so chats pick up the new plugin. The agent's tools are now called `gellius_search`, `gellius_get` and `gellius_collections`.
 
 ## What it reads, and what it doesn't touch
 
 | | |
 |---|---|
-| **Reads** | Gellius's library file (`gellius.db`), opened with SQLite `mode=ro` and `query_only`, so a write is refused by SQLite itself. Tables: `captures`, `captures_fts`, `collections`, `deleted_captures`. |
+| **Reads** | Gellius's library file (`gellius.db`), opened with SQLite `mode=ro` and `query_only`, so a write is refused by SQLite itself. Tables: `captures`, `captures_fts`, `collections`, `deleted_captures`. And Gellius's AI Apps settings (`agent_access.json` in its app folder, `~/Library/Application Support/Gellius` on a Mac, `%LOCALAPPDATA%\Gellius Data` on Windows), on every call. |
 | **Writes** | Only inside Hermes's own data folder: `<hermes home>/plugin-data/gellius/config.json` (if you set `db_path`) and `…/screenshots/<id>.png` when `gellius_get` opens a capture that has a screenshot. |
 | **Talks to** | The Gellius app on the same computer. On a Mac, through its private search socket (`~/Library/Application Support/Gellius/agent/search.sock`, readable only by your account). On Windows, through a private named pipe whose random name the app writes to `%LOCALAPPDATA%\Gellius Data\agent\search.pipe` (readable only by your account); the plugin opens only a pipe named like Gellius's own. It sends the search text and gets back capture ids and scores. If the app isn't running, nothing is sent and search falls back to words. Override the path (the socket, or on Windows the file holding the pipe's name) with `GELLIUS_AGENT_SOCKET` (or its old name, `CORTIVE_AGENT_SOCKET`). |
 | **Never** | Network calls, credentials, `.env`/`auth.json`/keychain reads, background services, changes to Gellius's library or settings, self-updates. |
@@ -70,6 +72,16 @@ Everything stays on your computer. The recalled text is sent to whichever model 
 ### Not in group chats
 
 If Hermes is in a group chat, channel or thread (Telegram, Discord, Slack…), Gellius switches itself off there: no automatic recall, and its tools decline, so nobody else in the chat sees your saved material. Turn `shared_chats` on in `hermes memory setup` if you really want it. Anyone who can message your Hermes bot directly can ask it about your Gellius, so keep the bot's allowed users to yourself. Scheduled jobs and sub-agents can still search, but get no automatic recall.
+
+### Your Gellius settings apply
+
+Gellius's **Settings › AI Apps** rule Hermes the same way they rule the AI apps connected there (Gellius 0.2.6 or later):
+
+- **Let AI apps read my library** off: Hermes recalls nothing, and its Gellius tools tell the agent the library isn't shared, so it can tell you where to turn it on. No warning appears in your chats.
+- **Keep Out of AI Apps:** collections, sites and kinds of save you keep out read as if they were never saved, in recall, search, reading a save and the collection overview. Hermes isn't told they exist.
+- A change applies to Hermes's next search; no new chat needed.
+
+Not yet: Hermes's reads don't appear in Gellius's **What AI Apps Read** list, which today lists only the AI apps connected in Settings.
 
 ### Passwords and keys are hidden from the model
 
@@ -112,6 +124,7 @@ score = 1.00 × relevance     FTS5 bm25, scaled 0..1 against the best candidate
 | Situation | What happens |
 |---|---|
 | Gellius isn't installed or the library is missing | The provider doesn't activate. Hermes shows which path was checked and how to fix it. |
+| AI apps are switched off in Gellius's Settings | The provider stays active but recalls nothing; its tools say how to turn AI apps on. |
 | The library is from an older Gellius (schema < 11) | Doesn't activate, and asks you to update Gellius. |
 | A newer Gellius (schema > 11) | Activates, and notes once that the plugin may need an update. |
 | Gellius is saving a capture at that moment | Recall waits up to 1.5 s, then skips that turn quietly. Tools wait up to 5 s, then say "Gellius is busy". |

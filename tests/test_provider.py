@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -41,6 +42,7 @@ def _load_plugin():
 
 plugin = _load_plugin()
 _REAL_USER_TZ = plugin._user_tz
+_REAL_DEFAULT_APP_DIR = plugin.default_app_dir  # tests patch it so they never read the real app's settings
 
 
 class _Ctx:
@@ -60,6 +62,18 @@ class ProviderTestCase(unittest.TestCase):
         self.db = make_fixture.build(self.tmp / "cortive.db", now=self.FIXTURE_NOW)
         self.home = self.tmp / "hermes-home"
         self.home.mkdir()
+        # Gellius's AI Apps settings, beside the library as in a CORTIVE_DATA_DIR folder. Off by
+        # default, as in the app; most tests are about reading, so they turn it on.
+        self.allow()
+        # Never read the real Gellius's settings from tests.
+        no_app_dir = self.tmp / "no-app-dir"
+        patcher = unittest.mock.patch.object(plugin, "default_app_dir", lambda: no_app_dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def allow(self, enabled=True, **hidden):
+        """Writes Gellius's AI Apps settings: `hiddenCollections`, `hiddenSites`, `hiddenKinds`."""
+        (self.tmp / "agent_access.json").write_text(json.dumps({"enabled": enabled, **hidden}), encoding="utf-8")
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -1095,8 +1109,10 @@ class FirstRunTests(ProviderTestCase):
                 new, old = home / folders[0], home / folders[1]
                 with mock.patch.object(plugin.Path, "home", lambda: home), \
                      mock.patch.object(plugin.sys, "platform", platform), \
+                     mock.patch.object(plugin, "default_app_dir", _REAL_DEFAULT_APP_DIR), \
                      mock.patch.dict(os.environ, {"LOCALAPPDATA": str(home / "Local")}):
                     self.assertEqual(new / "agent" / name, plugin.default_socket_path())
+                    self.assertEqual(new, plugin.default_app_dir())  # where the AI Apps settings are
                     old.mkdir(parents=True)
                     self.assertEqual(old / "agent" / name, plugin.default_socket_path())
                     new.mkdir(parents=True)
@@ -1365,6 +1381,141 @@ class AppSearchTests(ProviderTestCase):
         app, p = self.with_app(ranked())
         p.handle_tool_call("gellius_search", {"query": "kayak " * 400})
         self.assertLessEqual(len(app.requests[0]["query"]), 1000)
+
+
+class AiAppsSettingsTests(ProviderTestCase):
+    """Gellius's Settings › AI Apps rule the plugin as they rule the app's MCP server: nothing is
+    read while "Let AI apps read my library" is off, and what the user keeps out of AI apps
+    (collections, sites, kinds of save) reads as if it were never saved."""
+
+    def ids(self, p, **args):
+        return {r["id"] for r in self.search(p, **args)}
+
+    def assert_off(self, p):
+        for tool, args in [("gellius_search", {"query": "tomato"}), ("gellius_search", {"query": "*", "source": "pdf"}),
+                           ("gellius_get", {"id": "tagged-1"}), ("gellius_collections", {}),
+                           ("gellius_collections", {"collection": "Garden"})]:
+            out = json.loads(p.handle_tool_call(tool, args))
+            self.assertFalse(out["success"], (tool, out))
+            self.assertIn("Settings", out["error"])
+            self.assertIn("Let AI apps read my library", out["error"])
+            self.assertNotIn("Tomato", json.dumps(out))
+        self.assertEqual("", p.prefetch("what did I save about kayak rental", session_id="s1"))
+
+    def test_switched_off_nothing_is_read(self):
+        p = self.provider()
+        self.allow(False)
+        self.assert_off(p)
+
+    def test_no_settings_or_unreadable_settings_count_as_off(self):
+        p = self.provider()
+        (self.tmp / "agent_access.json").unlink()
+        self.assert_off(p)
+        (self.tmp / "agent_access.json").write_text("{not json", encoding="utf-8")
+        self.assert_off(p)
+        (self.tmp / "agent_access.json").write_text('{"enabled": "yes"}', encoding="utf-8")
+        self.assert_off(p)
+
+    def test_the_app_folder_settings_are_used_when_none_are_beside_the_library(self):
+        app_dir = self.tmp / "app-dir"
+        app_dir.mkdir()
+        (self.tmp / "agent_access.json").unlink()
+        with unittest.mock.patch.object(plugin, "default_app_dir", lambda: app_dir):
+            p = self.provider()
+            self.assert_off(p)
+            (app_dir / "agent_access.json").write_text('{"enabled": true}', encoding="utf-8")
+            self.assertIn("tagged-1", self.ids(p, query="tomato"))
+
+    def test_a_change_in_settings_applies_to_the_next_call(self):
+        p = self.provider()
+        self.assertIn("tagged-1", self.ids(p, query="tomato"))
+        self.allow(False)
+        self.assertFalse(json.loads(p.handle_tool_call("gellius_search", {"query": "tomato"}))["success"])
+        self.allow(True)
+        self.assertIn("tagged-1", self.ids(p, query="tomato"))
+
+    def test_switched_off_the_provider_stays_available_without_a_warning(self):
+        # Hermes shows a warning for an unavailable provider in every session; the switch is the
+        # user's own choice, so the agent is told when it asks, not the user on every chat.
+        self.allow(False)
+        p = plugin.GelliusMemoryProvider(db_path=str(self.db), app_socket=str(self.tmp / "no-app.sock"))
+        self.assertTrue(p.is_available(), p.unavailable_reason())
+
+    def test_a_kept_out_collection_reads_as_never_saved(self):
+        p = self.provider()
+        self.allow(hiddenCollections=["col-garden"])
+        self.assertNotIn("tagged-1", self.ids(p, query="tomato"))
+        self.assertNotIn("tagged-2", self.ids(p, query="tomato basil"))
+        self.assertNotIn("tagged-1", self.ids(p, query="*", source="pdf"))
+        self.assertFalse(json.loads(p.handle_tool_call("gellius_get", {"id": "tagged-1"}))["success"])
+        overview = json.loads(p.handle_tool_call("gellius_collections", {}))
+        self.assertNotIn("Garden", json.dumps(overview))
+        self.assertNotIn("Tomato", json.dumps(overview))
+        self.assertEqual(9, overview["total_captures"])  # 11 readable minus the 2 garden saves
+        for wanted in ("Garden", "col-garden"):
+            out = json.loads(p.handle_tool_call("gellius_collections", {"collection": wanted}))
+            self.assertFalse(out["success"], out)
+            self.assertNotIn("Tomato", json.dumps(out))
+        # Other collections are untouched.
+        self.assertIn("hvac-notes", self.ids(p, query="henderson hvac"))
+
+    def test_a_kept_out_site_and_its_subdomains_read_as_never_saved(self):
+        p = self.provider()
+        self.allow(hiddenSites=["https://www.Paddle.Example.com/login"])
+        self.assertEqual(set(), self.ids(p, query="kayak rental"))
+        self.assertFalse(json.loads(p.handle_tool_call("gellius_get", {"id": "new-kayak"}))["success"])
+        self.allow(hiddenSites=["example.com"])
+        self.assertEqual(set(), self.ids(p, query="kayak rental") | self.ids(p, query="henderson hvac"))
+        self.assertIn("tagged-1", self.ids(p, query="tomato"))  # a local file has no site
+
+    def test_a_kept_out_kind_reads_as_never_saved(self):
+        p = self.provider()
+        self.allow(hiddenKinds=["screenshots"])
+        self.assertEqual(set(), self.ids(p, query="quokka launch checklist"))
+        self.assertFalse(json.loads(p.handle_tool_call("gellius_get", {"id": "shot"}))["success"])
+        overview = json.loads(p.handle_tool_call("gellius_collections", {}))
+        self.assertNotIn("screenshot_capture", json.dumps(overview["by_source"]))
+        self.allow(hiddenKinds=["documents"])
+        self.assertEqual(set(), self.ids(p, query="tomato"))  # a PDF and a Markdown file
+        self.assertIn("new-kayak", self.ids(p, query="kayak rental"))
+
+    def test_kept_out_saves_are_left_out_of_recall(self):
+        p = self.provider()
+        self.assertIn("Kayak", p.prefetch("what did I save about kayak rental", session_id="a"))
+        self.allow(hiddenSites=["paddle.example.com"])
+        self.assertNotIn("Kayak", p.prefetch("what did I save about kayak rental", session_id="b"))
+
+    def test_kept_out_saves_ranked_by_the_app_are_left_out(self):
+        app = fake_app(ranked(("tagged-1", 0.9), ("new-kayak", 0.8)))
+        self.addCleanup(app.close)
+        p = self.provider(app_socket=app.path)
+        self.allow(hiddenCollections=["col-garden"])
+        out = json.loads(p.handle_tool_call("gellius_search", {"query": "tomato kayak"}))
+        self.assertEqual("meaning+words", out["engine"])
+        self.assertNotIn("tagged-1", {r["id"] for r in out["results"]})
+        self.assertIn("new-kayak", {r["id"] for r in out["results"]})
+
+    def test_kinds_match_the_app(self):
+        # agent_tools::kind_of in the Gellius app: a file's kind comes from its type.
+        cases = [("browser_extension", "https://a.com", "web"), ("browser_capture", "", "web"),
+                 ("screenshot_capture", "", "screenshots"), ("clipboard_capture", "clipboard://local", "clipboard"),
+                 ("watched_folder", "file:///Users/me/IMG_1.HEIC", "photos"),
+                 ("watched_folder", "/Users/me/memo.m4a", "audio"),
+                 ("watched_folder", "C:\\Users\\me\\plan.docx", "documents"),
+                 ("pdf_import", "file:///a.pdf", "documents"), ("png_import", "", "photos"),
+                 ("mp3_import", "", "audio"), ("markdown_import", "file:///n.md", "documents"),
+                 ("watched_folder", "file:///a/photo.jpg#page=2", "photos"), ("rss", "https://x.com", "other")]
+        for source, url, kind in cases:
+            self.assertEqual(kind, plugin.kind_of(source, url), (source, url))
+
+    def test_sites_are_compared_as_the_app_compares_them(self):
+        access = plugin.AiAppsSettings.parse(json.dumps({"enabled": True, "hiddenSites": [
+            "https://www.Bank.com/login", "user@mail.example.org:443", "", "not a site!"]}))
+        self.assertEqual(["bank.com", "mail.example.org"], access.hidden_sites)
+        self.assertTrue(access.site_hidden("online.bank.com"))
+        self.assertTrue(access.site_hidden("WWW.BANK.COM."))
+        self.assertFalse(access.site_hidden("notbank.com"))
+        self.assertFalse(access.site_hidden(""))
 
 
 if __name__ == "__main__":
