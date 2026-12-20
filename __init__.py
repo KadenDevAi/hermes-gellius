@@ -276,11 +276,15 @@ def file_extension(path_or_url: str) -> Optional[str]:
     return name.rsplit(".", 1)[1].translate(_ASCII_LOWER) if "." in name else None
 
 
+# Pages from a bookmarks, Pocket or Omnivore import, as the app stores them (link_import::SOURCE).
+IMPORTED_WEB = "imported_web"
+
+
 def kind_of(source: str, url: str) -> str:
     """The kind of save, as Settings › AI Apps names it. A file's kind comes from the file, wherever
     it was saved from (a watched folder's saves all have the source "watched_folder")."""
     source, url = source or "", url or ""
-    if source in ("browser_extension", "browser_capture"):
+    if source in ("browser_extension", "browser_capture", IMPORTED_WEB):
         return "web"
     if source == "screenshot_capture":
         return "screenshots"
@@ -351,7 +355,11 @@ class AiAppsSettings:
 
     def kept_out(self, source: Any, url: Any, domain: Any) -> bool:
         """Whether a save is kept out by its site or its kind (collections are checked in SQL)."""
-        return self.site_hidden(str(domain or "")) or kind_of(str(source or ""), str(url or "")) in self.hidden_kinds
+        source, url = str(source or ""), str(url or "")
+        # Imported web pages counted as "Everything else" until app 0.2.14: a library that ticked
+        # that to hide them keeps them hidden (the app's AgentAccess::kind_hidden).
+        legacy = source == IMPORTED_WEB and "other" in self.hidden_kinds
+        return self.site_hidden(str(domain or "")) or kind_of(source, url) in self.hidden_kinds or legacy
 
 
 def _sql_text(value: str) -> str:
@@ -1748,7 +1756,7 @@ _SOURCE_ALIASES: dict[str, tuple[str, ...]] = {
     "voice": ("m4a_import", "wav_import", "mp3_import"),
     "recording": ("m4a_import", "wav_import", "mp3_import"),
     "document": ("pdf_import", "docx_import", "rtf_import", "markdown_import", "html_import", "txt_import"),
-    "web": ("browser_extension",),
+    "web": ("browser_extension", IMPORTED_WEB),
     "browser": ("browser_extension",),
     "page": ("browser_extension",),
     "article": ("browser_extension",),
