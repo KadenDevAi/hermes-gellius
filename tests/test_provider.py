@@ -1590,8 +1590,15 @@ class AppKeepOutCasesTests(unittest.TestCase):
                 self.assertEqual(case["enabled"], access.enabled)
                 self.assertEqual(case["hidden_kinds"], access.hidden_kinds)
 
+    def test_kept_out_by_kind(self):
+        for case in self.CASES["kept_out"]:
+            with self.subTest(**case):
+                access = plugin.AiAppsSettings(True, hidden_kinds=tuple(case["hidden_kinds"]))
+                self.assertEqual(case["kept_out"], access.kept_out(case["source"], case["url"], ""))
+
     def test_every_case_cites_the_app(self):
-        for section in ("kind_of", "without_fragment", "file_extension", "normalize_site", "site_hidden", "settings"):
+        for section in ("kind_of", "without_fragment", "file_extension", "normalize_site", "site_hidden", "settings",
+                        "kept_out"):
             self.assertTrue(self.CASES[section], section)
             for case in self.CASES[section]:
                 self.assertRegex(case["from_app"], r"^(src|tests)/[a-z_]+\.rs:\d+ ", case)

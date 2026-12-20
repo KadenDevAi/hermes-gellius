@@ -2,7 +2,7 @@
  "about": "Keep Out rules as the Gellius app applies them, copied from the app's own tests so this plugin can't drift from them quietly. Each case cites the app file (under apps/desktop/src-tauri/) and line. When the app's rules change, update these cases from its tests.",
  "app_repo": "KadenDevAi/cortive-AI",
  "app_branch": "cortive-v2",
- "app_commit": "37a5b68",
+ "app_commit": "9cb6f313",
  "kind_of": [
   {
    "source": "watched_folder",
@@ -243,6 +243,12 @@
    "url": "file:///p/Invoice #7.pdf#page=2",
    "kind": "documents",
    "from_app": "src/embeddings.rs:471 recognizes_pdfs_and_local_images + kind_of"
+  },
+  {
+   "source": "imported_web",
+   "url": "https://example.com/recipe",
+   "kind": "web",
+   "from_app": "src/agent_tools.rs:1158 imported_web_pages_are_web_pages_for_keep_out"
   }
  ],
  "without_fragment": [
@@ -387,6 +393,44 @@
     "photos"
    ],
    "from_app": "src/agent_tools.rs:1145 kinds_and_sites_are_named_plainly"
+  }
+ ],
+ "kept_out": [
+  {
+   "source": "imported_web",
+   "url": "https://running.example/imported",
+   "hidden_kinds": [
+    "web"
+   ],
+   "kept_out": true,
+   "from_app": "tests/agent_tools.rs:662 imported_web_pages_are_hidden_with_web_pages"
+  },
+  {
+   "source": "imported_web",
+   "url": "https://running.example/imported",
+   "hidden_kinds": [
+    "other"
+   ],
+   "kept_out": true,
+   "from_app": "tests/agent_tools.rs:662 imported_web_pages_are_hidden_with_web_pages"
+  },
+  {
+   "source": "browser_extension",
+   "url": "https://bread.example/saved",
+   "hidden_kinds": [
+    "other"
+   ],
+   "kept_out": false,
+   "from_app": "tests/agent_tools.rs:662 imported_web_pages_are_hidden_with_web_pages"
+  },
+  {
+   "source": "clipboard_capture",
+   "url": "https:///copied",
+   "hidden_kinds": [
+    "web"
+   ],
+   "kept_out": false,
+   "from_app": "tests/agent_tools.rs:662 imported_web_pages_are_hidden_with_web_pages"
   }
  ]
 }
