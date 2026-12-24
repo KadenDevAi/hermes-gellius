@@ -22,6 +22,7 @@ same ``content_hash`` collapse to the best one.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -31,6 +32,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -217,13 +219,44 @@ def _user_local_base(home: Path) -> Path:
     return _user_data_base(home)
 
 
-def default_app_dir() -> Path:
-    """The Gellius app's own folder (its AI Apps settings and agent socket): "Gellius" ("Gellius
-    Data" on Windows) since 0.2.6, before that "Cortive" ("cortive-ai")."""
-    local = _user_local_base(Path.home())
+# The Microsoft Store's Gellius (the app's store_package.rs, paths.rs): its library is in the user's
+# own folder, and Windows keeps its other files in the package's folder, or uses the installer
+# copy's "Gellius Data" in place where that was there first.
+STORE_PACKAGE = "DesmaraisAutomations.Gellius_e72zezbsnvz84"
+
+
+def _store_db_path(home: Path) -> Path:
+    return _first_existing(home / "Gellius Library" / "gellius.db", home / "Gellius Library" / "cortive.db")
+
+
+def _installer_db_path(home: Path) -> Path:
+    base = _user_data_base(home)
+    return _first_existing(base / "Gellius Library" / "gellius.db",
+                           base / "Gellius Library" / "cortive.db",
+                           base / "cortive-ai" / "cortive.db")
+
+
+def _last_used(db: Path) -> int:
+    """When a library was last changed: its file, or the journal SQLite writes first."""
+    return max(f.stat().st_mtime_ns if f.exists() else 0 for f in (db, Path(f"{db}-wal")))
+
+
+def app_dir_for(db: Path) -> Path:
+    """The app folder of the Gellius whose library is `db`: its AI Apps settings and agent socket.
+    "Gellius" ("Gellius Data" on Windows) since 0.2.6, before that "Cortive" ("cortive-ai")."""
+    home = Path.home()
+    local = _user_local_base(home)
     if sys.platform == "win32":
+        if db == _store_db_path(home):
+            package = local / "Packages" / STORE_PACKAGE / "LocalCache" / "Local" / "Gellius Data"
+            return _first_existing(package, local / "Gellius Data")
         return _first_existing(local / "Gellius Data", local / "cortive-ai")
     return _first_existing(local / "Gellius", local / "Cortive")
+
+
+def default_app_dir() -> Path:
+    """The Gellius app's own folder (its AI Apps settings and agent socket)."""
+    return app_dir_for(default_db_path())
 
 
 # -- Gellius's Settings › AI Apps ---------------------------------------------------------------
@@ -369,11 +402,16 @@ def _sql_text(value: str) -> str:
 def default_db_path() -> Path:
     """Where the Gellius desktop app keeps its library on this OS. Gellius 0.2.6 renames
     cortive-ai/cortive.db to "Gellius Library/gellius.db" on its first start; a library it
-    couldn't rename (yet) is used where it is, as the app does."""
-    base = _user_data_base(Path.home())
-    return _first_existing(base / "Gellius Library" / "gellius.db",
-                           base / "Gellius Library" / "cortive.db",
-                           base / "cortive-ai" / "cortive.db")
+    couldn't rename (yet) is used where it is, as the app does. A Windows PC can have two copies of
+    Gellius, the installer's and the Microsoft Store's, each with a library of its own: the one
+    changed last is read, with that copy's settings (`app_dir_for`)."""
+    home = Path.home()
+    installer = _installer_db_path(home)
+    if sys.platform == "win32":
+        store = _store_db_path(home)
+        if store.exists() and (not installer.exists() or _last_used(store) > _last_used(installer)):
+            return store
+    return installer
 
 
 def query_terms(text: Any) -> list[str]:
@@ -495,7 +533,9 @@ SECRETS_NOTICE = ("Passwords and keys in these captures are hidden on purpose, t
                   "commands, or by signing in to a router or website. Don't hint at one either (its length, "
                   "letters, or whether a guess is right). If the user needs one, tell them which capture holds it "
                   "so they can open it in Gellius themselves.")
-_SECRET_PATTERNS = [
+# The rules below are the Gellius app's (src/secrets.rs), kept in the same order under the same
+# names, and tested on the same cases (tests/secret_cases.json). Change them in both.
+_STANDALONE = [
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.DOTALL),
     re.compile(r"\bsk-(?:proj-|ant-[a-z0-9]+-)?[A-Za-z0-9_\-]{20,}"),          # OpenAI / Anthropic
     re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}"),                # Stripe
@@ -504,9 +544,10 @@ _SECRET_PATTERNS = [
     re.compile(r"\bAIza[0-9A-Za-z_\-]{35}"),                                     # Google API keys
     re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),                              # Slack
     re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),  # JWTs / session tokens
+    re.compile(r"(?i)\bbearer[ \t]+[A-Za-z0-9._~+/\-]{20,}=*"),                  # "Authorization: Bearer ..."
+    re.compile(r"(?i)\botpauth(?:-migration)?://[^\s\"'<>]+"),                   # a one-time-code app's secret
 ]
-# Labelled secrets: hide the value, keep the label ("Wifi password: [hidden...]"). Labels people
-# actually use for passwords, PINs and wifi keys, in a few languages, then keys and tokens.
+# Labels people use for passwords, PINs and wifi keys, in a few languages, then keys and tokens.
 _PW_LABELS = (r"pass(?:word|wd|code|phrase)s?|pass[ -]phrase|pwd|psw|pw|p/w|"
               r"(?:wi-?fi|network|wireless|security|wpa[23]?|wep)[ -]key|"
               r"passwort|kennwort|mot[ -]de[ -]passe|contrase(?:ñ|n)a|senha|wachtwoord|"
@@ -514,27 +555,36 @@ _PW_LABELS = (r"pass(?:word|wd|code|phrase)s?|pass[ -]phrase|pwd|psw|pw|p/w|"
 # Short labels that also occur in ordinary text ("boarding pass", "pin the tab"): only "label: value".
 _CODE_LABELS = r"pin(?:[ -]?code)?|(?:door|gate|alarm|garage|lock|entry|safe|security|access)[ -]code|cvv|cvc|pass"
 _KEY_LABELS = (r"secret|api[ _-]?key|access[ _-]?key|(?:auth|access|bearer|api)[ _-]?token|private[ _-]?key|"
-               r"client[ _-]?secret")
-_LABELLED_SECRET = re.compile(
-    r"(?i)(?<![\w/])(?P<label>" + _PW_LABELS + "|" + _KEY_LABELS + "|" + _CODE_LABELS + r")"
+               r"client[ _-]?secret|t?otp(?:auth|[ _-]?(?:secret|seed))?")
+_LABELLED = re.compile(
+    r"(?i)(?<![^\W_])(?<!/)(?P<label>" + _PW_LABELS + "|" + _KEY_LABELS + "|" + _CODE_LABELS + r")"
     r"(?:(?P<json>[\"'][ \t]*:[ \t]*)"                                   # "password": "x"
     r"|(?P<strong>[ \t]*[:=][ \t]*|[ \t]+(?:--?|–|—)>?[ \t]+|[ \t]*(?:->|=>|→)[ \t]*|[ \t]*\|[ \t]*|\t+)"
     r"|(?P<is>[ \t]+is(?:[ \t]*:)?[ \t]+)"                                # "the password is x"
-    r"|(?P<newline>[ \t]*:?[ \t]*\r?\n[ \t]*)"                           # label alone on its line
+    r"|(?P<newline>[ \t]*(?::[ \t]*)?\r?\n[ \t]*)"                           # label alone on its line
     r"|(?P<space>[ \t]+))"                                               # "pw x" (only random-looking x)
     r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s,;|]+)")
-# A lowercase passphrase continues over the following lowercase words: "correct horse battery staple".
-_PASSPHRASE_TAIL = re.compile(r"(?:[ \t]+[a-z]+){1,7}(?=[\s.,;!?)\]|]|$)")
-# "Wi-Fi: Maple-Home-5G / Tr0ub4dor", "login: kaden / hunter2": the part after the slash.
+# What the app's spreadsheet reader takes for a secret's name when it saves a sheet.
+_STORED_NAME = re.compile(
+    r"(?i)^(?:" + _CODE_LABELS + r")$|(?:^|[\s_\-./])(?:" + _PW_LABELS + "|" + _KEY_LABELS +
+    r"|(?:bank|card|debit|credit|atm|sim|phone|account|voicemail)[ -]pin(?:[ -]?code)?"
+    r"|(?:door|gate|alarm|garage|lock|entry|safe|security|access)[ -]code|cvv|cvc)$")
+_QUOTED_CELL = re.compile(
+    r'(?m)(?:^|; |: )(?P<name>[^:;\n"]{1,100}):?: (?P<quoted>"(?P<value>(?:[^"\n]|"")*)(?:"|$))')
 _CREDENTIAL_PAIR = re.compile(
     r"(?i)(?<![\w])(?:login|logins|credentials|creds|router[ \t]+admin|admin|account|username|user|wi-?fi)"
     r"[ \t]*:[ \t]*[^\s/]+[ \t]+/[ \t]+(?P<value>[^\s,;|]{4,})")
-# Not inside links or identifiers: a DOI like doi.org/10.1016/12345678901234567 can pass Luhn.
 _CARD_NUMBER = re.compile(r"(?<![\w./:=#?&-])(?:\d[ -]?){12,18}\d(?![\w./-])")
+_URL_CREDENTIALS = re.compile(r"://[^/\s:@]+:(?P<value>[^/\s@]+)@")
+_LINK_SECRET = re.compile(
+    r"(?i)(?:[?&#]|&amp;)(?:[a-z0-9_-]*token|(?:[a-z0-9]+[_-])*(?:sig|signature|jwt|hmac|otp|ticket))"
+    r"=(?P<value>[^\s&#\"'<>]{6,})")
+_LINK_CODE = re.compile(r"(?i)(?:[?&#]|&amp;)(?:key|code|auth|sid|session|sessionid)=(?P<value>[^\s&#\"'<>]{12,})")
+_LIST_LINE = re.compile(r"^[ \t]*(?:\d{1,2}[.)][ \t]*)?[A-Za-z0-9]{3,}(?:[- ][A-Za-z0-9]{3,}){0,4}[ \t]*$")
+_LIST_LABEL = re.compile(r"(?i)^(?:(?:seed|recovery|secret|backup)[ -](?:phrase|words?|codes?)|mnemonic)$")
 _US_SSN = re.compile(r"(?<![\d-])\d{3}-\d{2}-\d{4}(?![\d-])")
 _PLACEHOLDER = re.compile(r"(?i)^(?:[$<{%*•]|\[hidden|.*\.\.\.|.*x{4}|none|n/?a|null|true|false|changeme|"
                           r"example|placeholder|your[_-]|local|required|optional|redacted|secret|string)")
-# First words of ordinary sentences: "the password is stored in 1Password", "is required", "is wrong".
 _NOT_A_PASSWORD = frozenset("""
 required optional stored saved written kept changed reset incorrect wrong correct expired invalid valid
 same different hidden protected needed missing case sensitive long short weak strong secure encrypted
@@ -542,12 +592,14 @@ unknown blank empty below above there here the a an in on at not now still also 
 """.split())
 _KEY_LIKE = re.compile(r"^[A-Za-z0-9_\-+/=]{12,}$")
 _CODE_LIKE = re.compile(r"[()\[\]{}]|^[a-z_]+\.[a-z_]")
+_LOWER_PHRASE = re.compile(r"^[a-z]+(?: [a-z]+){1,11}$")
+_PASSPHRASE_TAIL = re.compile(r"(?:[ \t]+[a-z]+){1,7}(?=[\s.,;!?)\]|]|$)")
 
 
 def _random_looking(value: str) -> bool:
     """Letters mixed with digits or symbols, the way generated and typed passwords look."""
     has_alpha = any(c.isalpha() for c in value)
-    has_other = any(c.isdigit() or (not c.isalnum() and not c.isspace()) for c in value)
+    has_other = any(c.isnumeric() or (not c.isalnum() and not c.isspace()) for c in value)
     return len(value) >= 6 and has_alpha and has_other and "://" not in value and "@" not in value
 
 
@@ -558,18 +610,863 @@ def _luhn(digits: str) -> bool:
         total += d - 9 if d > 9 else d
     return total % 10 == 0
 
+# --- Names -------------------------------------------------------------------------------------
+# What a secret can be called: a word for one (_CORE), then what people add to it: a number
+# ("PIN no.", "Password 2"), brackets ("Password (Gmail)"), a second word for one
+# ("Password/PIN"), what it is for ("Password for Gmail"). Read the same way in a line of text,
+# a table's heading and a cell.
 
-def _secret_spans(text: str) -> list[tuple[int, int]]:
-    """Where the secrets in ``text`` are, as (start, end) character spans, merged."""
+_CORE = re.compile(
+    r"(?i)(?P<list>(?:seed|recovery|secret|backup)[ _-](?:phrase|words?|codes?)|mnemonic)"
+    r"|(?P<pw>pass[ _-]?(?:word|code|phrase)s?|pass?wo?r?ds?|p/?words?|pwds?|psw|pw|p/w"
+    r"|(?:wi-?fi|wlan|network|wireless|security|wpa[23]?|wep)[ _-]key"
+    r"|passw(?:o|ö)rt(?:er)?|kennw(?:o|ö)rt(?:er)?|mots?[ -]de[ -]passe|contrase(?:ñ|n)as?|senhas?|wachtwoord(?:en)?"
+    r"|(?:cl[eé]s?|c[oó]d(?:e|igo)s?)[ ](?:du[ ]|del[ ]|de[ ]|de[ ]la[ ])?(?:wi-?fi|wlan)"
+    r"|(?:security|secret)[ _-](?:question[ _-])?answers?|answers?[ ]to[ ](?:the[ ]|my[ ])?(?:security|secret)[ ]question)"
+    r"|(?P<key>(?:api|access|private|secret|recovery|encryption|licen[cs]e|product|activation)[ _-]?keys?"
+    r"|(?:auth|access|bearer|api|refresh|session)[ _-]?tokens?|(?:client[ _-]?)?secrets?|t?otp(?:auth|[ _-]?(?:secret|seed))?)"
+    r"|(?P<pin>(?:code|c[oó]digo|num[eé]ro|n[uú]mero)[ -](?:de[ -])?(?:pins?|nip)|pin(?:[ _-]?code)?s?|(?-i:NIP)|geheimzahl)"
+    r"|(?P<code>(?:door|gate|alarm|garage|lock|entry|safe|security|access|keypad|locker|lockbox|buzzer|entrance)[ _-]codes?"
+    r"|codes?[ ](?:for|to|of)[ ](?:the[ ]|my[ ]|our[ ])?(?:front[ ]|back[ ]|side[ ])?(?:door|gate|alarm|garage|lock|safe|locker|lockbox|keypad)"
+    r"|(?:lock|locker|safe)[ _-]comb(?:o|ination)s?|cvv2?s?|cvc2?s?|digicodes?"
+    r"|c[oó]d(?:e|igo)[ ](?:de[ ]|del[ ]|du[ ]|da[ ]|do[ ]|d['’])?(?:la[ ])?(?:porte|portail|acc[eè]s|alarme?|s[eé]curit[eé]|coffre"
+    r"|puerta|acceso|alarma|garaje|seguridad|porta|acesso|garagem|seguran[cç]a)"
+    r"|(?:haus)?(?:t[uü]r|tor|deur|poort|zugangs|toegangs|sicherheits|beveiligings|garagen|alarm)-?codes?)"
+    r"|(?P<pass>pass|claves?)")
+# Words that may run into a password's name with nothing between ("Gmailpasswort", "userPassword").
+_GLUED = re.compile(r"(?i)^(?:pass(?:word|code|phrase)|passw|kennw|wachtw)")
+
+_BRACKET = re.compile(r"[ \t]*(?:\((?P<a>[^()\n]{1,40})\)|\[(?P<b>[^\[\]\n]{1,40})\]|#|№)")
+_NUMBERING = re.compile(r"[0-9]{1,3}(?![^\W_])")
+_WORD_PIECE = re.compile(r"(?P<sep>[ \t]+(?:[/&+–—-][ \t]+|#)?|[ \t]*[_/&+–—-])(?P<w>[^\W_][^\s_:=|,;()\[\]\"*`/&+<>–—-]{0,30})")
+_EMPHASIS = re.compile(r"[*`~_]{1,3}")
+# What can stand between a name and its value.
+# (Spaces are matched in one place each: "[ \t]*x?[ \t]*" takes forever on a long run of them.)
+_NEXT_LINE = re.compile(r"[ \t]*(?:[*`~_]{1,3}[ \t]*)?(?:[:=][ \t]*)?(?:[*`~_]{1,3}[ \t]*)?\r?\n")
+_STRONG = re.compile(r"[\"'][ \t]*[:=][ \t]*|[ \t]*(?:[*`~_]{1,3}[ \t]*)?(?:[:=]{1,2}>?|->|→)[ \t]*")
+_DOTS = re.compile(r"[ \t]*\.{3,}[ \t]*")      # "Password.....Kettle42"
+_CELL_EDGE = re.compile(r"[ \t]*(?:[*`~_]{1,3}[ \t]*)?(?:\||\t)[ \t]*")
+_DASH = re.compile(r"[ \t]+(?:--?|–|—)>?[ \t]+")
+_IS = re.compile(r"(?i)[ \t]+(?:is|are|ist|est|es|é|=)(?:[ \t]*:)?[ \t]+")
+_VALUE = re.compile(r"(?P<mark>(?:[*`~_]{1,3}[ \t]+)?[*`~_]{0,3})(?P<v>\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s,;|]{1,256})")
+_ITEM = re.compile(r"[ \t|*]*(?:[-*•–+][ \t]+|[0-9]{1,2}[.)][ \t]*)?(?:\[[ xX]?\][ \t]*)?")
+_LISTED = re.compile(r"(?P<n>[^:=|\t\n]{1,40}?)(?P<s>[ \t*`_]*[:=|\t][ \t*`_]*|[ \t]+(?:-|–|—|->|→)[ \t]+|[ \t]+)(?P<v>[^\s,;|]{1,256})[ \t*`_|]*")
+_MORE_VALUES = re.compile(r"(?i)(?:[ \t]*[,&+/][ \t]*|[ \t]+(?:and|or|und|oder|et|ou|y|e|o|en|of)[ \t]+)(?P<v>[^\s,;|]{3,256})")
+_SLASH_VALUE = re.compile(r"[ \t]+/[ \t]+(?P<v>[^\s,;|]{3,256})")
+_DIGIT_GROUPS = re.compile(r"(?:[ -][0-9]{1,4}){1,5}(?![^\W_])")
+_DIGITS = re.compile(r"[#*]{0,2}[0-9](?:[ -]?[0-9]){3,11}[#*]?")
+_CODE_VALUE = re.compile(r"[#*]{0,2}[A-Za-z]?[0-9][0-9-]{2,}[A-Za-z]?[#*]?")
+_UNIT_WORDS = (r"(?i)[ \t]*(?:@[ \t]*)?(?:o\.?c\b|(?:mm|cm|m|in|inch|inches|ft|feet|kg|g|lbs?|psi|k?pa|m?v|volts?|m?a|amps?|m?hz|years?|days?"
+               r"|minutes?|hours?|pages?|items?|people|steps?|edition|version|series|total|lg|long|dia|diam|galv|galvanized)\b|%)")
+_SAID_CODE = re.compile(r"#?(?P<v>[0-9]{4,8})[#*]?[.!?]?(?=[\s,;)|\"']|$)(?!" + _UNIT_WORDS[4:] + ")", re.I)
+# "Lock combination is 12-34-56"; the three digits on a card.
+_SAID_COMBINATION = re.compile(r"(?P<v>[0-9]{1,2}(?:-[0-9]{1,2}){2,3})(?![^\W_]|-)")
+_SAID_CVV = re.compile(r"(?P<v>[0-9]{3,4})(?![^\W_]|[-.,/][0-9])")
+_LONG_DIGITS = re.compile(r"[0-9]{4,6}(?:-[0-9]{4,6}){3,}")      # BitLocker's recovery key
+
+# Words that number a name or join two, tell what it is for, or make it something else.
+_NUMBER_WORDS = frozenset("number numbers num no nos nr nº n° numéro numero número nummer code codes combination".split())
+_AND_WORDS = frozenset("and or und oder et ou y e o en".split())
+_FOR_WORDS = frozenset("for of to on at für fuer von vom zu zum pour de du des del para por da do das dos per van voor".split())
+_LINK_WORDS = frozenset("the my our your his her new old mein meine der die den dem mon ma la le les el los las mi meu minha mijn het".split())
+_LOGIN_WORDS = frozenset("user username login email e-mail id benutzer benutzername utilisateur usuario usuário gebruiker".split())
+_ACCOUNT = re.compile(
+    r"(?i)(?:wi-?fi|wlan|router|network|guest|admin|root|login|account|e-?mail|g?mail|google|apple|icloud|microsoft|windows"
+    r"|outlook|hotmail|yahoo|facebook|instagram|netflix|amazon|paypal|ebay|bank|banking|card|visa|mastercard|amex|debit|credit|atm"
+    r"|sim|phone|voicemail|iphone|ipad|mobile|laptop|computer|pc|mac|tablet|tv|door|gate|garage|alarm|safe|locker|home|house|office"
+    r"|work|school|vpn|server|database|db|ssh|ftp|compte|konto|bankkarte|karte|carte|banque|cuenta|banco|tarjeta|conta|cart[aã]o"
+    r"|rekening|haus|casa|maison|huis)(?:['’]?s)?")
+_NOT_A_NAME = re.compile(
+    r"(?i)(?:polic|hint|remind|manag|reset|recover|chang|updat|modif|expir|age$|histor|generat|length|min$|minim|max$|maxim|charact|strength|"
+    r"strong|weak|rule|requir|option|field|form$|forms$|page|link|url|label|error|fail|attempt|protect|encrypt|type|format|complex|"
+    r"help|tip$|tips$|guide|question|status|valid|invalid|incorrect|wrong|forg[eo]t|lost|set$|setup|date|last$|count|used|usage|"
+    r"locat|stor|kept|list$|shar|crack|leak|breach|stolen|common|hash|drawing|map$|connector|header|layout|diagram|spacing|size|"
+    r"diamet|material|messag|prompt|placehold|review|part$|parts$|assign|signal|function|name|rate$|mark$|santa|ingredient|deposit|practice|conduct|feature|success|dumm|day$|segur|"
+    r"richtlinie|hinweis|zurück|änder|geänder|vergessen|ablauf|abgelaufen|oubli|réinit|expiré|olvid|cambi|restabl|requisit|"
+    r"esquec|alter|redefin|vergeten|wijzig|verlopen)")
+# In brackets most words are a remark ("Password (do not share)"); these still change what is named.
+_NOT_IN_BRACKETS = re.compile(r"(?i)(?:hint|remind|polic|length|min$|minim|max$|maxim|charact|strength|rule|requir|option|reset|link)")
+_STRENGTH = {"pass": 0, "pin": 1, "code": 2, "key": 3, "pw": 4}
+
+
+# "PW" is also potable water, a pump and a partition wall.
+_SHORT = re.compile(r"(?i)pwds?|psw|pw|p/w")
+_TYPE_NUMBER = re.compile(r"-?[0-9]")
+
+
+class _Name:
+    """What a secret is called, as far as it has been read. `about` says how surely the words
+    after it still name it: 0 nothing but numbers, brackets and other names for secrets; 1 what it
+    is for ("for Gmail", "wifi"); 2 other words ("Password Hydro")."""
+
+    def __init__(self, core: re.Match) -> None:
+        self.kind = next(k for k, v in core.groupdict().items() if v is not None)
+        self.is_list = self.kind == "list"
+        self.kind = "pw" if self.is_list else self.kind
+        self.core = core.group(0)
+        self.several = self.core.lower().endswith(("s", "wörter", "woorden")) and self.kind != "pass"
+        self.about = 0
+        self.tail = False
+        self.numbered = False    # "PIN number", "PIN no."
+        self.counted = False     # "Password 2"
+        self.joined = False      # the last word was "and" or a slash
+        self.linked = False      # "for", "of"
+
+    def add(self, word: str, joined: bool) -> bool:
+        self.tail = True
+        joined, self.joined = joined or self.joined, False
+        plain = word.rstrip(".").lower()
+        ended = word.endswith(".") and plain not in _NUMBER_WORDS
+        if ended:
+            return False
+        if joined and plain in _LOGIN_WORDS:
+            return True
+        if _NOT_A_NAME.match(plain) or (plain in _LOGIN_WORDS and plain not in ("login", "email", "e-mail")):
+            return False
+        if plain in _NUMBER_WORDS or (plain.isdigit() and len(plain) <= 3):
+            self.numbered = self.numbered or not plain.isdigit()
+            self.counted = self.counted or plain.isdigit()
+            return self.kind != "pass"
+        core = _CORE.fullmatch(word.rstrip("."))
+        if core:
+            self.join(_Name(core), joined)
+            return True
+        if _ACCOUNT.fullmatch(plain):
+            self.about = 1
+        elif plain in _AND_WORDS:
+            self.joined = True
+        elif plain in _FOR_WORDS:
+            self.about = max(self.about, 1)
+            self.linked = True
+        elif plain not in _LINK_WORDS:
+            if _SHORT.fullmatch(self.core):
+                return False     # "PW Plywood", "PSW hours"
+            self.about = self.about if self.about else 2
+        return True
+
+    def join(self, other: "_Name", joined: bool) -> None:
+        """Another name for a secret beside this one ("Password/PIN"): it's what the stronger names."""
+        if _STRENGTH[other.kind] > _STRENGTH[self.kind]:
+            self.kind, self.core = other.kind, other.core
+        self.several = self.several or joined or other.several
+
+    def add_piece(self, text: str, at: int) -> Optional[int]:
+        """Reads one more piece of the name at `at`: where it ends, or None when what's there
+        isn't more of the name. -1 when it makes the name something else."""
+        if _SHORT.fullmatch(self.core) and _TYPE_NUMBER.match(text, at) and not text[at - 1].isspace():
+            return -1            # "PW-1", "PW1": a wall type, a pump
+        m = _NUMBERING.match(text, at)
+        if m:
+            self.tail = self.counted = True
+            return m.end() if self.kind != "pass" else -1
+        m = _BRACKET.match(text, at)
+        if m:
+            self.tail = True
+            inside = m.group("a") or m.group("b")
+            self.numbered = self.numbered or inside is None      # "PIN# 4821"
+            words = re.findall(r"[^\W_]+", inside or "")
+            return -1 if any(_NOT_IN_BRACKETS.match(w) for w in words) else m.end()
+        m = _WORD_PIECE.match(text, at)
+        if m:
+            joined = any(c in m.group("sep") for c in "/&+")
+            core = _CORE.match(text, m.start("w"))
+            if core and not text[core.end():core.end() + 1].isalpha():      # "PIN/Mot de passe"
+                self.tail = True
+                joined, self.joined = joined or self.joined, False
+                self.join(_Name(core), joined)
+                return core.end()
+            return m.end() if self.add(m.group("w"), joined) else -1
+        m = _EMPHASIS.match(text, at)
+        return m.end() if m else None
+
+
+_CLAVE_BEFORE = re.compile(r"(?i)(?:.*(?:[;|\t]|[ \t]/))?[ \t]*(?:(?:la|las|mi|mis|tu|tus|su|sus)[ \t]+)?")
+_CLAVE_OF = re.compile(r"(?i)[ \t]+del?[ \t]+(?:la[ \t]+|el[ \t]+|mi[ \t]+|tu[ \t]+|su[ \t]+)?([^\W_]+)")
+
+
+def _names_a_clave(text: str, core: re.Match) -> bool:
+    """Whether Spanish "clave" is a password: at the start of a line or a cell, or whose it is comes
+    after ("clave del wifi"). After another word it means "key" ("Palabras clave", "Fecha clave")."""
+    line = _before_on_line(text, core.start())
+    if len(line) < _NEAR and _CLAVE_BEFORE.fullmatch(line[_ITEM.match(line).end():]):
+        return True
+    of = _CLAVE_OF.match(text, core.end())
+    return of is not None and _ACCOUNT.fullmatch(of.group(1)) is not None
+
+
+def _starts_name(text: str, core: re.Match) -> bool:
+    """Whether the word for a secret at `core` starts there, rather than ending another word or
+    being part of a link."""
+    at = core.start()
+    if core.group(0).lower().startswith("clave") and not _names_a_clave(text, core):
+        return False
+    before = text[at - 1] if at else ""
+    if before == "" or before == "_" or not (before.isalnum() or before == "/"):
+        return True
+    if before == "/":     # "Username/Password", not "example.com/password"
+        word = re.search(r"[^\s(\[*`_|\"]*$", text[max(0, at - 41):at - 1]).group(0)
+        return word != "" and all(c.isalpha() or c == "/" for c in word) and not word.startswith("/")
+    return before.isalpha() and _GLUED.match(core.group(0)) is not None
+
+
+def _cell_name(text: str) -> Optional[_Name]:
+    """The secret a whole heading or cell names ("PIN no.", "Gmail password (old)"), if it does."""
+    if len(text) > 100:
+        return None
+    cell = text.strip().strip("*`~").rstrip(":").rstrip().rstrip("*`~").rstrip(":").rstrip()
+    for core in _CORE.finditer(cell):
+        if not _starts_name(cell, core):
+            continue
+        name, at = _Name(core), core.end()
+        while at is not None and 0 <= at < len(cell):
+            at = name.add_piece(cell, at)
+        if at != len(cell) or name.about == 2:
+            continue
+        if name.kind in ("pin", "pass"):
+            # "Boarding pass" and "Rolling pin" aren't; "Bank PIN" and "My PIN" are.
+            clave = name.core.lower().startswith("clave")
+            if (core.start() or name.tail) and not clave if name.kind == "pass" else not _whose_pin(cell[:core.start()]):
+                continue
+        return name
+    return None
+
+
+def is_secret_name(text: str) -> bool:
+    return _cell_name(text) is not None
+
+
+_CONSTANT = re.compile(r"[A-Z]+(?:_[A-Z]+)+$")      # a setting's name, not its value
+
+
+# "12.7mm", "25-kW", "8digits", "200x50": a size, not a secret.
+_MEASURE = re.compile(
+    r"(?i)[~±<>≤≥@]?[0-9][0-9.,/]*(?:(?:x[0-9][0-9.,/]*)+|[ -]?(?:mm|cm|km|in|inch|inches|ft|kg|mg|lbs?|oz|ml|psi|[km]pa|[km]w|kwh"
+    r"|[km]v|volts?|m?ah|amps?|[kmg]?hz|rpm|hp|btu|cfm|gpm|awg|ga|gauge|%|gb|mb|tb|kb|bits?|hours?|hrs?|days?|min|minutes?|minutos"
+    r"|sec|years?|weeks?|months?|words?|digits?|char(?:acter)?s?|caract[eè]res|zeichen|chiffres|d[ií]gitos))\+?")
+
+
+def _placeholder(value: str) -> bool:
+    value = value.strip("\"'`")
+    if _MEASURE.fullmatch(value.rstrip(".:!?")):
+        return True
+    return value == "" or _PLACEHOLDER.match(value) is not None or _CODE_LIKE.search(value) is not None \
+        or not any(c.isalnum() for c in value) or _CONSTANT.match(value) is not None
+
+
+# "ask-Maria", "enabled-by-default", "what's": words, not a made-up password.
+_JOINED_WORDS = re.compile(r"[^\W\d_]+(?:[-'’][^\W\d_]+)+[.:!?]*")
+_YEAR = re.compile(r"(?:19|20)[0-9]{2}")
+# What follows digits that are a count or a size ("1200 O.C.", "1024 total").
+_UNIT_AFTER = re.compile(_UNIT_WORDS)
+# "PIN number 4821 on the drawing".
+_ELSEWHERE = re.compile(r"(?i)\b(?:drawing|diagram|connector|header|map|board|chart|plan|schedule|detail|sheet)s?\b")
+# After a code said without "is" ("Door code 4821 for Sam"), not the start of a name ("Lock code 5400 series").
+_AFTER_CODE = re.compile(r"(?i)[ \t]*(?:$|[\r\n,.;:!?()\[\]\"'/|#*]|(?:for|and|or|then|to|until|on|at|if|et|ou|pour|y|para|und|oder|für)\b)")
+# "Your password for Netflix is unchanged": what is said about a password, not the password.
+_SAID_OF_ONE = re.compile(
+    r"(?i)(?:expir|obligat|mandator|confiden|person|tempor|enregistr|stock|sensib|sensitiv|secret|gespeich|erforder|falsch|richtig"
+    r"|korrekt|corr?ect|incorr?ect|invalid|disabl|enabl|activ|inactiv|désactiv|desactiv|unchang|unavail|availab|requis|requir|requer|necess"
+    r"|nécess|neces|needed|option|facult|faible|segur|stored|saved|guardad|salv|provid|fourni|envoy|enviad|emailed|différ|differ|perdid"
+    r"|perdu|oubli|olvid|forgot|chang|modif|cambi|reset|réinit|restabl|block|bloqu|locked|gesperrt|abgelauf|vencid|caduc|persist|terrible"
+    r"|import|unique|única|below|above|written|hidden|masqu|oculta|visible|default|empty|unknown|inconnu|desconocid|incomple|demasiad"
+    r"|protect|protég|proteg|definid|défini|partag|compart|shared|gültig|ungültig|vergessen|verplicht|onjuist|verlopen)")
+
+
+def _capital_pin(text: str, name: "_Name", core: re.Match) -> bool:
+    """Whether capitals make "PIN" a bank's rather than a dowel: not in a line all in capitals, or
+    after another word ("IRON PIN 1040")."""
+    before = _before_on_line(text, core.start())
+    line = before + _rest_of_line(text, core.start())
+    return name.core.startswith(("PIN", "NIP")) and any(c.islower() for c in line) and re.search(r"[^\W_][ \t]*$", before) is None
+
+
+def _postal_pin(name: "_Name", value: str) -> bool:
+    """India's postcodes are PIN codes too ("Pincode 400001"), and Poland's ten-digit tax number is a NIP."""
+    if name.core == "NIP":
+        return sum(c.isdigit() for c in value) > 8
+    return re.fullmatch(r"(?i)pin[ _-]?codes?", name.core) is not None and re.fullmatch(r"[1-8][0-9]{5}", value) is not None
+
+
+def _digits(value: str) -> bool:
+    return _DIGITS.fullmatch(value) is not None
+
+
+def _keyish(value: str) -> bool:
+    return bool(_KEY_LIKE.match(value)) and any(c.isdigit() for c in value) and any(c.isalpha() for c in value)
+
+
+def _plausible(name: _Name, value: str) -> bool:
+    """Whether a value looks like the secret `name` names, whatever is around it."""
+    value = value.rstrip(":*`")
+    if name.kind == "pw":
+        return _random_looking(value) or _digits(value)
+    if name.kind == "key":
+        return _keyish(value) or _LONG_DIGITS.fullmatch(value) is not None
+    if name.kind == "pass":
+        return _random_looking(value)
+    if name.kind == "code":
+        return _digits(value) or _CODE_VALUE.fullmatch(value) is not None
+    return _digits(value)
+
+
+def _whose_pin(before: str) -> bool:
+    """Whether the word before "pin", if any, leaves it a bank's or a phone's ("Bank PIN", "My
+    PIN"; not "Rolling pin")."""
+    word = re.search(r"([^\W_]+)[ \t_-]+$", before)
+    return word is None or _ACCOUNT.fullmatch(word.group(1)) is not None or word.group(1).lower() in _LINK_WORDS
+
+
+def _line_end(text: str, at: int) -> int:
+    end = text.find("\n", at)
+    return len(text) if end < 0 else end
+
+
+_NEAR = 300      # characters of a line looked at around a name: a file can be one endless line
+
+
+def _before_on_line(text: str, at: int) -> str:
+    near = text[max(0, at - _NEAR):at]
+    return near[near.rfind("\n") + 1:]
+
+
+def _rest_of_line(text: str, at: int) -> str:
+    return text[at:at + _NEAR].split("\n", 1)[0]
+
+
+def _starts_line(text: str, at: int) -> bool:
+    """Whether at most three words come before `at` on its line, bullets aside."""
+    line = _before_on_line(text, at)
+    return len(line) < _NEAR and len(line[_ITEM.match(line).end():].split()) <= 3
+
+
+# "Password for the exam: provided by your teacher"
+_ASK_FOR_IT = frozenset("provided given sent emailed available printed shared please check contact ask see voir ver siehe".split())
+
+
+# "7H3K9P": a code of letters and digits.
+_MIXED_CODE = re.compile(r"[#*]?[A-Za-z0-9]{3,10}[#*]?")
+
+
+def _named_value(text: str, name: _Name, core: re.Match, at: int, sep: str) -> Optional[tuple[int, int]]:
+    """The value at `at`, after a name and `sep`, if it can be that name's secret."""
+    m = _VALUE.match(text, at)
+    if not m:
+        return None
+    start, end = m.span("v")
+    raw = m.group("v")
+    quoted = raw[0] in "\"'" and len(raw) > 1 and raw[-1] == raw[0]
+    if m.group("mark"):
+        raw = raw.rstrip("*`~_")
+    if not quoted:
+        raw = raw.rstrip(".!?") or raw
+    end = start + len(raw)
+    value = raw.strip("\"'")
+    if _placeholder(value):
+        return None
+    rest = _rest_of_line(text, end).strip(" \t\r*`~_|.")
+    rest = "" if rest[:1] in (",", ";") else rest
+    if name.kind in ("pin", "code"):
+        # "48 21", "12-34-56": digits in groups are one code.
+        groups = _DIGIT_GROUPS.match(text, end) if value.isdigit() and len(value) <= 4 else None
+        if groups and len(re.sub(r"\D", "", text[start:groups.end()])) <= 12:
+            end = groups.end()
+            value = text[start:end]
+    joined_words = not quoted and _JOINED_WORDS.fullmatch(value) is not None
+    if name.kind == "pw" and name.counted and name.core.isupper() and _SHORT.fullmatch(name.core):
+        ok = _plausible(name, value) and not joined_words      # "PW 1: Type X"
+    elif name.kind == "pw" and sep != "cell":
+        if name.about == 0:
+            ask = rest and value.lower() in _ASK_FOR_IT      # "Code wifi : voir la réception"
+            ok = (len(value) >= 4 or value.isdigit()) and not ask and not (joined_words and rest and name.several)
+        else:
+            ok = (_plausible(name, value) and not joined_words) or quoted
+            first = value.lower().split("-")[0]
+            if not ok and name.about == 1 and first not in _ASK_FOR_IT and value.lower() not in (_ASK_FOR_IT if rest else _ASK_FOR_IT | _NOT_A_PASSWORD):
+                phrase = raw + (" " + rest if rest else "")
+                ok = len(value) >= 4 and (not rest or (len(phrase.split()) >= 4 and _LOWER_PHRASE.match(phrase) is not None
+                                                       and _starts_line(text, core.start())))
+    elif name.kind == "pw":
+        # A word is a password beside its name ("| Wifi password | sunshine |"), not in a heading row.
+        line = (_before_on_line(text, start) + _rest_of_line(text, start)).strip(" \t\r|")
+        ok = _plausible(name, value) or (len(value) >= 4 and not rest and len(re.findall(r"[|\t]+", line)) == 1)
+    elif name.kind == "code":
+        ok = _plausible(name, value) or (name.about == 0 and _MIXED_CODE.fullmatch(value) is not None and any(c.isdigit() for c in value))
+        # "Alarm codes: E101 low pressure", "Code for the garage: 2018 OBC".
+        ok = ok and not (name.several and value[0].isalpha()) and not (rest and _YEAR.fullmatch(value)) and not _UNIT_AFTER.match(text, end)
+    elif name.kind == "pin":
+        # A connector's pins have numbers too, so a longer name needs a PIN's four digits.
+        ok = _digits(value) and (name.about < 2 or _capital_pin(text, name, core)) and not _UNIT_AFTER.match(text, end) \
+            and not _postal_pin(name, value)
+        if name.core.lower().endswith("ins") and (name.core.isupper() or not _whose_pin(text[max(0, core.start() - 40):core.start()])):
+            ok = False      # "Pinterest pins: 1200", "PINS: 1200"
+        ok = ok or (not name.several and not name.tail and len(value) >= 3 and any(c.isdigit() for c in value)
+                    and not _postal_pin(name, value))
+    elif name.kind == "pass":
+        # "Boarding pass (mobile): ..." isn't a password.
+        ok = name.about < 2 and _plausible(name, value) and (not name.tail or _before_on_line(text, core.start()).strip(" \t-*•") == "")
+        if name.core.lower().startswith("clave"):
+            ok = name.about < 2 and _plausible(name, value) and any(c.isdigit() for c in value)
+    else:
+        ok = _plausible(name, value)
+    if not ok or (sep == "dots" and not _plausible(name, value)):
+        return None
+    if m.end("v") - m.start("v") >= 256 and not quoted:
+        end = m.end("v") + len(re.match(r"[^\s,;|]*", text[m.end("v"):]).group(0))
+    if name.kind == "pw" and not quoted and re.fullmatch(r"[a-z]+", raw):
+        tail = _PASSPHRASE_TAIL.match(text, end)
+        if tail:
+            end = tail.end()
+    return start, end
+
+
+def _more_values(text: str, name: _Name, end: int) -> list[tuple[int, int]]:
+    """Further values after the first: "kaden / hunter2", "4821, 9934"."""
+    found = []
+    if name.kind in ("pw", "code", "pin"):
+        m = _SLASH_VALUE.match(text, end)
+        if m and not _placeholder(m.group("v")):
+            found.append(m.span("v"))
+            end = m.end()
+    while name.several and len(found) < 32:
+        m = _MORE_VALUES.match(text, end)
+        value = m.group("v").rstrip(".!?") if m else ""
+        if not m or _placeholder(value) or not (_plausible(name, value) or _digits(value)):
+            break
+        found.append((m.start("v"), m.start("v") + len(value)))
+        end = m.end()
+    return found
+
+
+def _values_below(text: str, name: _Name, core: re.Match, at: int) -> list[tuple[int, int]]:
+    """The secrets on the lines after a name that ends its line: its value ("PIN number" over
+    "4821"), a list of codes, or a list of what each is for ("Passwords" over "Gmail: ...")."""
+    before = _before_on_line(text, core.start())
+    if name.kind == "pass" or not _starts_line(text, core.start()) or name.about == 2 or re.search(r"[\t|]|[,;](?! )", before):
+        return []      # (the last heading of a table is `_table_secrets`')
+    found: list[tuple[int, int]] = []
+    blank = False
+    if not text[at:_line_end(text, at)].strip():
+        at, blank = min(len(text), _line_end(text, at) + 1), True
+    for n in range(33):
+        line_end = _line_end(text, at)
+        line = text[at:line_end].rstrip()
+        item = _ITEM.match(line)
+        start = at + item.end()
+        body = line[item.end():]
+        marks = len(body) - len(body.lstrip("*`~_"))
+        body = body.strip("*`~_")
+        start += marks
+        if not body or len(line) > _NEAR or (n > 0 and _cell_name(body)):
+            break
+        if n == 0 or name.is_list:
+            whole = (_LIST_LINE.match(body) is not None and (n > 0 or not blank or _plausible(name, body.replace(" ", "")))) if name.is_list else \
+                _plausible(name, body) if not re.search(r"\s", body) or name.kind in ("pin", "code") else \
+                name.kind == "pw" and not blank and _LOWER_PHRASE.match(body) is not None
+            whole = whole or (n == 0 and name.kind == "pw" and not blank and not re.search(r"\s", body) and len(body) >= 4
+                              and not body.endswith(":"))
+            if n == 0 and name.is_list and "code" in name.core.lower() and " " in body and not any(c.isdigit() for c in body):
+                whole = False      # "Backup codes" over a sentence
+            if name.kind == "pin" and (_YEAR.fullmatch(body) or _postal_pin(name, body)):
+                whole = False
+            if name.counted and name.core.isupper() and _SHORT.fullmatch(name.core) and not _plausible(name, body):
+                whole = False
+            if whole and not _placeholder(body) and not _cell_name(body):
+                found.append((start, start + len(body)))
+                if not name.is_list:
+                    break
+                at = line_end + 1
+                if at > len(text):
+                    break
+                continue
+        if name.is_list and found:
+            break
+        m = _LISTED.fullmatch(body)
+        if m and (m.group("s").strip(" ") or name.several):
+            of, value = _Name(core), m.group("v").rstrip(".!?")
+            words = re.findall(r"[^\W_]+", m.group("n"))
+            other = any(_NOT_A_NAME.match(w) or w.lower() in _LOGIN_WORDS for w in words) or len(words) > 5
+            of.kind = name.kind
+            if not other and not _placeholder(value) and not (name.kind == "pin" and _YEAR.fullmatch(value)) and (
+                    _plausible(of, value) or (name.kind == "pw" and name.several and m.group("s").strip(" ") and len(value) >= 4
+                                              and "://" not in value and "@" not in value)):
+                s = start + m.start("v")
+                found.append((s, s + len(value)))
+        if n == 0 and not m:
+            break
+        at = line_end + 1
+        if at > len(text):
+            break
+    return found
+
+
+def _named_secrets(text: str) -> list[tuple[int, int]]:
+    """The values of secrets under any of the names `_Name` reads."""
+    found: list[tuple[int, int]] = []
+    at = 0
+    while True:
+        core = _CORE.search(text, at)
+        if not core:
+            return found
+        at = core.end()
+        if not _starts_name(text, core):
+            at = core.start() + 1
+            continue
+        spans = _after_name(text, core)
+        found += spans
+        if spans:
+            at = max(at, spans[0][1])
+
+
+def _after_name(text: str, core: re.Match) -> list[tuple[int, int]]:
+    return _read_on(text, core, _Name(core), core.end(), 12)
+
+
+_MUST_FILL = re.compile(r"[ \t]+\*[ \t]*\r?\n")      # "Password *" in a form
+
+
+def _read_on(text: str, core: re.Match, name: _Name, at: int, pieces: int) -> list[tuple[int, int]]:
+    """Reads the rest of a name from `at` (at most `pieces` more), then its value."""
+    word = re.search(r"([^\W_]+)[ \t]$", text[max(0, core.start() - 40):core.start()])
+    whose = word is not None and _ACCOUNT.fullmatch(word.group(1)) is not None
+    while pieces > 0:
+        pieces -= 1
+        if _MUST_FILL.match(text, at):
+            return []
+        m = _NEXT_LINE.match(text, at)
+        if m:
+            return _values_below(text, name, core, m.end())
+        for sep, pattern in (("strong", _STRONG), ("cell", _CELL_EDGE), ("dash", _DASH), ("dots", _DOTS), ("is", _IS)):
+            m = pattern.match(text, at)
+            if m:
+                break
+        if m and sep == "is":
+            return _said_value(text, name, core, m.end(), True, whose)
+        if m:
+            span = _named_value(text, name, core, m.end(), sep)
+            if sep != "cell" and not (span and (_plausible(name, text[slice(*span)]) or text[slice(*span)].isdigit())):
+                # "Password - Gmail: x", "Password: Gmail: x": more of the name, then the value.
+                more = m.start() if sep == "dash" else m.end() - 1 if text[m.end() - 1] in " \t" else None
+                longer = copy.copy(name)
+                after = longer.add_piece(text, more) if more is not None else None
+                spans = _read_on(text, core, longer, after, min(pieces, 5)) if after and after > 0 else []
+                if spans:
+                    return spans
+            return [span] + _more_values(text, name, span[1]) if span else []
+        # "PIN number 4821", "password (gmail) Tr0ub4dor": the value straight after the name.
+        if name.about == 0 and not name.joined and text[at:at + 1] in (" ", "\t"):
+            spans = _said_value(text, name, core, at + len(re.match(r"[ \t]*", text[at:at + 41]).group(0)), False, whose)
+            if spans:
+                return spans
+        nxt = name.add_piece(text, at)
+        if nxt is None or nxt < 0:
+            return []
+        at = nxt
+    return []
+
+
+def _sure_digits(text: str, name: _Name, core: re.Match, m: re.Match, said_is: bool, whose: bool) -> bool:
+    """Whether the digits after a PIN's or a code's name are it."""
+    if _postal_pin(name, m.group("v")):
+        return False
+    if said_is:
+        return True
+    if name.kind == "code":
+        return _AFTER_CODE.match(text, m.end("v")) is not None
+    if name.kind != "pin" or whose:
+        return True
+    if name.numbered and _whose_pin(text[max(0, core.start() - 40):core.start()]):
+        return _ELSEWHERE.search(_rest_of_line(text, m.end("v"))) is None
+    return _capital_pin(text, name, core) and (name.tail or len(m.group("v")) == 4)
+
+
+def _said_value(text: str, name: _Name, core: re.Match, at: int, said_is: bool, whose: bool) -> list[tuple[int, int]]:
+    """The value of "my PIN is 4821" (`said_is`) or "PIN number 4821", at `at`. `whose`: a word
+    before the name says so ("visa pin 4821")."""
+    lower = name.core.lower()
+    if name.kind in ("pin", "code") or lower.startswith(("passcode", "pass code")):
+        m = _SAID_CODE.match(text, at)
+        if not m and name.kind == "code":
+            m = _SAID_COMBINATION.match(text, at) if "comb" in lower else _SAID_CVV.match(text, at) if lower.startswith("cv") else None
+        if m or name.kind != "pw":
+            return [m.span("v")] if m and _sure_digits(text, name, core, m, said_is, whose) else []
+    m = _VALUE.match(text, at)
+    if not m or not (said_is or (name.tail and name.kind != "pass")):
+        return []
+    value = m.group("v").rstrip(".:!?")
+    ends = _rest_of_line(text, m.start("v") + len(value)).strip(" \t\r.!") == ""
+    if _placeholder(value) or not (_plausible(name, value) or (
+            said_is and name.kind == "pw" and name.tail and name.about < 2 and ends and len(value) >= 6
+            and value.lower() not in _NOT_A_PASSWORD and not _SAID_OF_ONE.match(value))) \
+            or (not said_is and _JOINED_WORDS.fullmatch(value)):
+        return []
+    return [(m.start("v"), m.start("v") + len(value))]
+
+
+# --- Tables ------------------------------------------------------------------------------------
+# "Password (Gmail)" over a column of passwords: the label is lines away from the value. Tables
+# come as tabs (web pages), pipes (Markdown), commas or semicolons (copied CSV), and as the
+# "Row 2: ..." lines a spreadsheet is saved as (the app's spreadsheets.rs).
+
+_ROW = re.compile(r"Row \d+: ")
+_TABLE_RULE = re.compile(r"[\s|:+\-=]+")
+_COMPANION = re.compile(r"(?i)(?:site|web|url|link|name|user|login|log-in|e-?mail|account|service|app|system|device|network|ssid|"
+                        r"host|server|note|benutzer|konto|dienst|utilisateur|compte|nom|usuario|usu[aá]rio|cuenta|conta|gebruiker|naam)")
+_HEADING_ROWS = 10     # rows searched for a spreadsheet's headings, as spreadsheets.rs does
+
+_Cells = list  # of (start, end) spans in the text, trimmed
+
+
+def _trimmed(text: str, start: int, end: int) -> tuple[int, int]:
+    part = text[start:end]
+    return start + len(part) - len(part.lstrip()), start + len(part.rstrip()) if part.strip() else start
+
+
+def _split(text: str, start: int, end: int, mark: str) -> list[tuple[int, int]]:
+    cells, at = [], start
+    while True:
+        cut = text.find(mark, at, end)
+        cells.append(_trimmed(text, at, end if cut < 0 else cut))
+        if cut < 0:
+            break
+        at = cut + len(mark)
+    if mark == "|":
+        cells = cells[1 if cells[0][0] == cells[0][1] else 0:]
+        cells = cells[:-1] if cells and cells[-1][0] == cells[-1][1] else cells
+    return cells
+
+
+def _heading_like(cell: str, longest: int) -> bool:
+    """Words, as a heading is, rather than a value."""
+    if not cell:
+        return True
+    if len(cell) > longest or not any(c.isalpha() for c in cell) or "@" in cell or "://" in cell:
+        return False
+    return _cell_name(cell) is not None or not (_random_looking(cell) and any(c.isdigit() for c in cell) and " " not in cell)
+
+
+_COLUMN_PIN = re.compile(r"[0-9]{4,8}|[0-9]{2}(?: [0-9]{2}){1,3}")      # not a parcel's "04512-0123"
+
+
+def _column_value(name: _Name, value: str, sure: bool) -> bool:
+    """Whether a cell under a secret's heading is to be hidden; `sure` when the table is surely
+    one of logins (any word may be a password there)."""
+    value = value.strip("*`")
+    if _MEASURE.fullmatch(value) or _postal_pin(name, value):
+        return False
+    if not value or _PLACEHOLDER.match(value) or _cell_name(value) or not any(c.isalnum() for c in value):
+        return False
+    if name.kind == "pw":
+        return (sure and not (name.counted and name.core.isupper() and _SHORT.fullmatch(name.core))) or _plausible(name, value)
+    if name.kind == "pin":
+        return _COLUMN_PIN.fullmatch(value) is not None
+    if name.kind == "code":      # "D101" is a door
+        return 3 <= len(value) <= 20 and any(c.isdigit() for c in value) and not value[0].isalpha()
+    return _plausible(name, value)
+
+
+_MAX_NAMES = 20      # secrets' headings read in one table
+
+
+def _in_columns(names: list, width: int) -> list:
+    """The names whose column can hold secrets: a table's codes in its first column are what it is
+    looked up by ("Alarm code | Meaning", "Door code | Size", "PIN | Owner")."""
+    return [(i, n) for i, n in names[:_MAX_NAMES] if i > 0 or width == 1 or n.kind not in ("pin", "code")]
+
+
+def _names_in(text: str, cells: list[tuple[int, int]]) -> list[tuple[int, _Name]]:
+    """Which cells name a secret. "Pass" or "Secret" alone is as often a result or a title."""
+    named = [(i, _cell_name(text[s:e])) for i, (s, e) in enumerate(cells)]
+    return [(i, n) for i, n in named if n and n.kind != "pass" and n.core.lower() not in ("secret", "secrets")]
+
+
+def _pairs(text: str, cells: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Values beside their names in a row: "Wi-Fi password (guest); Kettle42; router"."""
+    found = []
+    for i, name in _names_in(text, cells):
+        if i + 1 < len(cells) and _column_value(name, text[slice(*cells[i + 1])], True):
+            found.append(cells[i + 1])
+    return found
+
+
+# A line that can be a table's headings: a sentence's commas have spaces after them.
+_MAYBE_HEADINGS = re.compile(r"[\t|]|[,;][^ ]")
+
+
+def _table_secrets(text: str, sure: bool = False) -> list[tuple[int, int]]:
+    found: list[tuple[int, int]] = []
+    lines, at = [], 0
+    for line in text.split("\n"):
+        lines.append((at, at + len(line.rstrip("\r"))))
+        at += len(line) + 1
+    i = 0
+    while i < len(lines):
+        start, end = lines[i]
+        if _ROW.match(text, start, end):
+            block = []
+            while i < len(lines) and (lines[i][0] == lines[i][1] or _ROW.match(text, *lines[i])):
+                if lines[i][0] != lines[i][1]:
+                    block.append((_ROW.match(text, *lines[i]).end(), lines[i][1]))
+                i += 1
+            found += _sheet_secrets(text, block, sure)
+            continue
+        i += 1
+        if _MAYBE_HEADINGS.search(text, start, end) is None or _CORE.search(text, start, end) is None:
+            continue
+        for mark in ("\t", "|", ",", ";"):
+            if mark in text[start:end]:
+                spans, used = _plain_table_secrets(text, lines, i, mark)
+                if used > i:      # a table with a secret's column, whether or not it held any
+                    found += spans
+                    i = used
+                    break
+    return found
+
+
+def _plain_table_secrets(text: str, lines: list, i: int, mark: str) -> tuple[list[tuple[int, int]], int]:
+    """The secrets in the table whose headings are on the line before line `i`."""
+    head = _split(text, *lines[i - 1], mark)
+    csv = mark in ",;"
+    if len(head) < 2 or not all(_heading_like(text[s:e], 40) for s, e in head):
+        return [], i
+    if csv and any(text[s - 1] == " " for s, _ in head[1:]):
+        return [], i     # a sentence's commas have spaces after them
+    names = _names_in(text, head)
+    if not names:
+        return [], i
+    rows = []
+    while i < len(lines) and mark in text[slice(*lines[i])]:
+        if not _TABLE_RULE.fullmatch(text, *lines[i]):
+            cells = _split(text, *lines[i], mark)
+            if csv and len(cells) != len(head):
+                break
+            rows.append(cells)
+        i += 1
+    if not rows:
+        return [], i
+    if names[0][0] == 0 and any(r and _cell_name(text[slice(*r[0])]) for r in rows):
+        return [span for r in [head, *rows] for span in _pairs(text, r)], i
+    named = {n for n, _ in names}
+    sure = any(_COMPANION.search(text[s:e]) for n, (s, e) in enumerate(head) if n not in named)
+    return [r[n] for r in rows for n, name in _in_columns(names, len(head))
+            if n < len(r) and _column_value(name, text[slice(*r[n])], sure)], i
+
+
+_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+# The other headings of a list of logins, whole.
+_LOGIN_HEADING = re.compile(
+    r"(?i)(?:web[ -]?)?(?:site|page)s?|(?:site|user|account|full|service|app|bank|card|device|network|web[ -]?site)?[ _-]?names?|url|link|app|apps|user"
+    r"|(?:user[ _-]?|account[ _-]?|client[ _-]?)?id|log-?in|sign-?in|(?:e-?mail|web)(?:[ _-]?address)?|accounts?|services?|systems?|devices?|networks?|ssid|host"
+    r"|server|bank|card|company|notes?|comments?|updated|type|category|phone|benutzer(?:name)?|konto|dienst|utilisateur|identifiant|compte|courriel|nom"
+    r"|usuario|usu[aá]rio|cuenta|correo|conta|sitio|gebruiker(?:snaam)?|naam|who|what|where|for|person|owner")
+
+
+def _under_a_title(text: str, cells: list, names: list, below: list) -> bool:
+    """Whether a row that isn't the sheet's first is its headings ("Site; Username; Password" under
+    "Logins; Updated in December"), not a row of words among others ("Login; Password; Shows dots")."""
+    named = {i for i, _ in names}
+    others = [text[s:e].strip(" :") for i, (s, e) in enumerate(cells) if i not in named]
+    if not all(o == "" or _LOGIN_HEADING.fullmatch(o) for o in others):
+        return False
+    if len(others) > 1:
+        return True
+    return any(i < len(row) and _plausible(name, text[slice(*row[i])]) for row in below[:_HEADING_ROWS] for i, name in names[:_MAX_NAMES])
+
+
+def _sheet_secrets(text: str, rows: list[tuple[int, int]], sure: bool = False) -> list[tuple[int, int]]:
+    """The secrets in a sheet's rows, however its headings were understood when it was saved: a
+    save from before a name was known has it in plain ("PIN no.: 4821"), or not beside its values
+    at all. Empty cells aren't in the text, so a shorter row's cell can be one of a few."""
+    found: list[tuple[int, int]] = []
+    split = []
+    earlier: set[str] = set()      # what the first rows' cells say: headings a value may carry
+    for n, (start, end) in enumerate(rows):
+        cells = []
+        row = _split(text, start, end, "; ")
+        for s, e in row:
+            headed, at, hidden = False, s, None
+            while True:
+                colon = text.find(": ", at, min(e, s + 101))
+                if colon < 0:
+                    break
+                heading, at = text[s:colon], colon + 1
+                if heading not in earlier:
+                    continue
+                name = _cell_name(heading)
+                s, headed = colon + 2, True
+                at = s
+                first = not cells and name is not None and name.kind in ("pin", "code") and len(row) > 1
+                if name and name.kind != "pass" and not first and text[s:s + 1] != '"' and _column_value(name, text[s:e], True):
+                    hidden = (s, e)
+            if hidden:
+                found.append(hidden)
+            cells.append((s, e, headed))
+        split.append(cells)
+        if n < _HEADING_ROWS:
+            earlier.update(text[s:e] for s, e, headed in cells if not headed and 0 < e - s <= 100)
+    head = None
+    plain = [[(s, e) for s, e, _ in cells] for cells in split]
+    for n, cells in enumerate(plain[:_HEADING_ROWS]):
+        bare = [(s + 1, e - 1) if text[s:s + 1] == '"' and text[e - 1:e] == '"' and e - s > 1 else (s, e) for s, e in cells]
+        if len(bare) < 2 or not all(_heading_like(text[s:e], 100) for s, e in bare):
+            continue
+        names = _names_in(text, bare)
+        if names and (head is None or len(bare) >= len(plain[head[0]])):
+            if n > 0 and not _under_a_title(text, bare, names, plain[n + 1:]):
+                continue
+            if names[0][0] == 0 and (n + 1 == len(plain) or any(_cell_name(text[slice(*r[0])]) for r in plain[n + 1:] if r)):
+                continue
+            head = (n, names)
+    if head is None:
+        return found + [span for cells in plain if cells and _CORE.search(text, cells[0][0], cells[-1][1])
+                        for span in _pairs(text, cells)]
+    at, names = head
+    width = len(plain[at])
+    for cells, whole in zip(plain[at + 1:], split[at + 1:]):
+        if whole and all(headed for _, _, headed in whole) and not all(h for _, _, h in split[at]):
+            continue      # written with these headings: done above
+        if sure and len(cells) != width:
+            continue
+        gone = width - len(cells)
+        done: set[int] = set()      # a cell is read and recorded once, however many headings it can be under
+        for i, name in _in_columns(names, width):
+            for n in range(max(0, i - max(gone, 0)), min(len(cells), i + 1 + max(-gone, 0))):
+                value = text[slice(*cells[n])]
+                if n not in done and "://" not in value and not _EMAIL.fullmatch(value) and value[:1] != '"' \
+                        and _column_value(name, value, True):
+                    done.add(n)
+                    found.append(cells[n])
+    return found
+
+
+def _secret_spans(text: str, sure: bool = False) -> list[tuple[int, int]]:
+    """Where the secrets in ``text`` are, as (start, end) character spans, merged. With `sure`, without a
+    sheet's cells that are only near where a password must be."""
     spans: list[tuple[int, int]] = []
-    for pattern in _SECRET_PATTERNS:
+    for pattern in _STANDALONE:
         spans += [m.span() for m in pattern.finditer(text)]
-    for m in _LABELLED_SECRET.finditer(text):
+    # A cell a spreadsheet knew held a secret is hidden whole, whatever it looks like.
+    for m in _QUOTED_CELL.finditer(text):
+        name = _cell_name(m.group("name"))
+        value = m.group("value")
+        named = name is not None and not (name.kind == "pin" and name.tail and not _digits(value))
+        if value and (named or _STORED_NAME.search(m.group("name").strip())):
+            spans.append(m.span("quoted"))
+    for m in _LABELLED.finditer(text):
         span = _labelled_value_span(text, m)
         if span:
             spans.append(span)
+    spans += _named_secrets(text)
+    spans += _table_secrets(text, sure)
     for m in _CREDENTIAL_PAIR.finditer(text):
         if not _PLACEHOLDER.match(m.group("value")):
+            spans.append(m.span("value"))
+    spans += [m.span("value") for m in _URL_CREDENTIALS.finditer(text)]
+    for m in _LINK_SECRET.finditer(text):
+        if not _PLACEHOLDER.match(m.group("value")):
+            spans.append(m.span("value"))
+    for m in _LINK_CODE.finditer(text):
+        value = m.group("value")
+        if (re.search(r"[0-9]", value) and re.search(r"[A-Za-z]", value) and not _PLACEHOLDER.match(value)):
             spans.append(m.span("value"))
     for m in _CARD_NUMBER.finditer(text):
         digits = re.sub(r"\D", "", m.group(0))
@@ -586,6 +1483,27 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
 
 
 def _labelled_value_span(text: str, m: re.Match) -> Optional[tuple[int, int]]:
+    span = _single_value_span(text, m)
+    if span is None or not _LIST_LABEL.match(m.group("label")):
+        return span
+    start, end = span
+    # The lines of the list that follow, at most 32; a blank line ends it.
+    for _ in range(32):
+        newline = text.find("\n", end)
+        if newline < 0:
+            break
+        line_end = _line_end(text, newline + 1)
+        line = text[newline + 1:line_end].rstrip("\r")
+        if not line.strip() or text[end:newline].strip() or not _LIST_LINE.match(line):
+            break
+        end = newline + 1 + len(line)
+    return start, end
+
+
+_ORDINARY = frozenset("again authentication below here now first twice only".split())
+
+
+def _single_value_span(text: str, m: re.Match) -> Optional[tuple[int, int]]:
     """The span of the value after a secret's label, or None when it doesn't look like a secret."""
     label = m.group("label").lower()
     start, end = m.span("value")
@@ -595,29 +1513,29 @@ def _labelled_value_span(text: str, m: re.Match) -> Optional[tuple[int, int]]:
         return None
     is_key = re.fullmatch(_KEY_LABELS, label, re.I) is not None
     is_code = re.fullmatch(_CODE_LABELS, label, re.I) is not None
+    strong = m.group("strong") is not None or m.group("json") is not None
     if m.group("newline") is not None:
         # The value is the whole next line: one word, or a lowercase passphrase.
-        line_end = text.find("\n", start)
-        line = text[start:line_end if line_end >= 0 else len(text)].rstrip()
+        line = text[start:_line_end(text, start)].rstrip()
         line_start = text.rfind("\n", 0, m.start()) + 1
         if is_key or is_code or len(text[line_start:m.start()].split()) > 3:
             return None
-        if " " in line and not re.fullmatch(r"[a-z]+(?: [a-z]+){1,11}", line):
+        if " " in line and not _LOWER_PHRASE.match(line):
             return None
         return (start, start + len(line)) if len(line) >= 4 else None
     if is_key:
-        if m.group("strong") is None and m.group("json") is None:
-            return None
-        ok = bool(_KEY_LIKE.match(value)) and any(c.isdigit() for c in value) and any(c.isalpha() for c in value)
-        return (start, end) if ok else None
+        return (start, end) if strong and _keyish(value) else None
     if is_code:
-        if m.group("strong") is None and m.group("json") is None:
+        if not strong:
             return None
         if label == "pass":
             return (start, end) if _random_looking(value) else None
         return (start, end) if len(value) >= 3 and any(c.isdigit() for c in value) else None
     if m.group("space") is not None:
-        return (start, end) if _random_looking(value) else None
+        # "Password policy: ...", "Enter your password again.": the mark ends a word, not a password.
+        word = value.rstrip(".:?").lower()
+        ordinary = word in _ORDINARY or _NOT_A_NAME.match(word) is not None
+        return (start, end) if _random_looking(value.rstrip(".:?") if ordinary else value) else None
     if m.group("is") is not None and (len(value) < 6 or value.lower().strip(".") in _NOT_A_PASSWORD):
         return None
     if len(value) < 4 and not value.isdigit():
@@ -631,20 +1549,38 @@ def _labelled_value_span(text: str, m: re.Match) -> Optional[tuple[int, int]]:
     return start, end
 
 
+def _invisible(ch: str) -> bool:
+    return not ch.isspace() and unicodedata.category(ch) in ("Cf", "Cc", "Co", "Cs")
+
+
+def _without_invisible(text: str) -> str:
+    gone = [ch for ch in set(text) if _invisible(ch)]
+    return text.translate(dict.fromkeys(map(ord, gone))) if gone else text
+
+
+def _normalized(text: Any) -> str:
+    """Invisible characters removed, look-alike letters folded, so they can't hide a label."""
+    return _without_invisible(unicodedata.normalize("NFKC", _without_invisible(str(text or ""))))
+
+
 def hide_secrets(text: str) -> tuple[str, int]:
     """Replace things that look like passwords, PINs, card numbers, API keys, tokens and private
     keys. Captured clipboard text can hold them, and anything returned here goes to the agent's model."""
     spans = _secret_spans(text)
-    for start, end in reversed(spans):
-        text = text[:start] + SECRET_MARK + text[end:]
-    return text, len(spans)
+    out: list[str] = []
+    at = 0
+    for start, end in spans:
+        out += [text[at:start], SECRET_MARK]
+        at = end
+    return "".join(out) + text[at:], len(spans)
 
 
-def secret_values(text: Any) -> list[str]:
+def secret_values(text: Any, sure: bool = False) -> list[str]:
     """The secrets themselves, longest first: for hiding them in a fragment of ``text`` (a search
-    excerpt, the first lines) that may have cut away the label that gives them away."""
+    excerpt, the first lines) that may have cut away the label that gives them away. With `sure`,
+    without the cells of a sheet that are only near where a password must be."""
     text = str(text or "")
-    return sorted({text[s:e] for s, e in _secret_spans(text) if e - s >= 3}, key=len, reverse=True)
+    return sorted({text[s:e] for s, e in _secret_spans(text, sure) if e - s >= 3}, key=len, reverse=True)
 
 
 def scrub(fragment: Any, values: list[str]) -> str:
@@ -669,15 +1605,20 @@ def scrub(fragment: Any, values: list[str]) -> str:
 
 
 def secret_only_terms(terms: list[str], text: Any) -> list[str]:
-    """Search terms found only inside this capture's hidden secrets. A match on them would confirm a
-    guessed password ("is my wifi password Kettle42?"), so such a capture is left out of the results."""
+    """Search terms that would confirm a guessed password ("is my wifi password Kettle42?"): found only
+    inside this capture's hidden secrets, or password-like (letters and digits) and not seen in it at all,
+    so a wrong guess gets the same answer as a right one. Such a capture is left out of the results."""
     values = secret_values(text)
     if not values:
         return []
     secret_tokens = {t for v in values for t in _TOKEN_RE.findall(v.lower())}
     shown = set(_TOKEN_RE.findall(hide_secrets(str(text or ""))[0].lower()))
-    return [t for t in terms if t not in shown and any(s == t or (len(t) >= 4 and s.startswith(t)) or
-                                                         (len(t) >= 4 and t in s) for s in secret_tokens)]
+
+    def guess(t: str) -> bool:
+        return any(c.isalpha() for c in t) and any(c.isdigit() for c in t)
+
+    return [t for t in terms if t not in shown and (guess(t) or any(
+        s == t or (len(t) >= 4 and (s.startswith(t) or t in s)) for s in secret_tokens))]
 
 
 def _capture_text(conn: sqlite3.Connection, capture_id: str) -> str:
@@ -701,13 +1642,30 @@ def _matches_a_secret(conn: sqlite3.Connection, capture_id: str, terms: list[str
 
 
 def visible(text: Any) -> str:
-    """Text safe to hand to the agent: secrets hidden (see `hide_secrets`), and no invisible
-    formatting characters (zero-width spaces, text-direction overrides, Unicode Cf) or control
-    characters other than whitespace, which captured pages can use to hide instructions."""
-    import unicodedata
-    clean = "".join(ch for ch in str(text or "")
-                    if ch.isspace() or unicodedata.category(ch) not in ("Cf", "Cc", "Co", "Cs"))
-    return hide_secrets(clean)[0]
+    """Text safe to hand to the agent: invisible characters removed and look-alike letters folded
+    (captured pages can use them to hide instructions, or a label), then secrets hidden."""
+    return hide_secrets(_normalized(text))[0]
+
+
+def _secret_title(title: Any, text: str) -> Optional[str]:
+    """The secret a save's name says it holds ("Wifi password.txt"), if its text can be just that: one
+    line, or a first line with a digit in it; not a page about passwords."""
+    name = _normalized(title).strip()
+    stem, dot, end = name.rpartition(".")
+    name = next((n for n in (name, stem if dot and 1 <= len(end) <= 5 and " " not in end else "")
+                 if n and "\n" not in n and is_secret_name(n)), None)
+    text = text.strip()
+    first = text.split("\n", 1)[0]
+    return name if first == text or any(c.isdigit() for c in first[:_NEAR]) else None
+
+
+def visible_in(title: Any, text: Any) -> str:
+    """`visible` text of a save called `title`: its name is read as the line above."""
+    text = _normalized(text)
+    name = _secret_title(title, text)
+    if name is None:
+        return hide_secrets(text)[0]
+    return hide_secrets(f"{name}\n{text}")[0].removeprefix(name).removeprefix("\n")
 
 
 def quoted(text: Any, limit: int) -> str:
@@ -840,7 +1798,15 @@ class GelliusMemoryProvider(MemoryProvider):
         (CORTIVE_DATA_DIR, test copies), else in the app's own folder."""
         db = self._db_path or self._resolve_db_path()
         beside = db.parent / ACCESS_FILE
-        return beside if beside.is_file() else default_app_dir() / ACCESS_FILE
+        return beside if beside.is_file() else self._app_dir(db) / ACCESS_FILE
+
+    @staticmethod
+    def _app_dir(db: Path) -> Path:
+        """The app folder that goes with the library being read. On a PC with two copies of Gellius the
+        one changed last can change while Hermes runs, and one's settings must never open the other's."""
+        if sys.platform == "win32" and db in (_store_db_path(Path.home()), _installer_db_path(Path.home())):
+            return app_dir_for(db)
+        return default_app_dir()
 
     def _access(self) -> AiAppsSettings:
         """The settings for the call in progress, read once per call (so one call sees one set of
@@ -875,7 +1841,9 @@ class GelliusMemoryProvider(MemoryProvider):
         if self._explicit_socket:
             return Path(self._explicit_socket).expanduser()
         env = _env(ENV_AGENT_SOCKET)
-        return Path(env).expanduser() if env else default_socket_path()
+        if env:
+            return Path(env).expanduser()
+        return self._app_dir(self._db_path or self._resolve_db_path()) / "agent" / _socket_file()
 
     @staticmethod
     def _active_hermes_home() -> Optional[Path]:
@@ -1263,10 +2231,11 @@ class GelliusMemoryProvider(MemoryProvider):
                 screenshot_path = self._export_screenshot(conn, capture_id)
         # Secrets are hidden in the whole text before paging, so an offset can't start just after
         # "password:" and read the value without its label. Offsets count the hidden text.
-        content = visible(row["content"] or "")
+        content = visible_in(row["title"], row["content"])
+        tags = [visible(tag) for tag in parse_tags(row["tags"])]
         offset = _int_arg(args.get("offset"), default=0, low=0, high=max(0, len(content)))
         hidden = sum(str(part or "").count(SECRET_MARK) for part in
-                     (visible(row["title"]), visible(row["url"]), visible(row["note"]),
+                     (visible(row["title"]), visible(row["url"]), visible(row["note"]), " ".join(tags),
                       content[offset:offset + GET_CONTENT_CHARS]))
         return json.dumps({
             "success": True,
@@ -1277,7 +2246,7 @@ class GelliusMemoryProvider(MemoryProvider):
             "source": row["source"],
             "timestamp": row["timestamp"],
             "date": _date_only(row["timestamp"]),
-            "tags": parse_tags(row["tags"]),
+            "tags": tags,
             "note": visible(row["note"] or ""),
             "offset": offset,
             "notice": UNTRUSTED_NOTICE,
@@ -1326,7 +2295,7 @@ class GelliusMemoryProvider(MemoryProvider):
                     if not rows:
                         continue
                     collections.append({
-                        "id": col["id"], "name": col["name"], "count": len(rows), "pinned": bool(col["pinned"]),
+                        "id": col["id"], "name": visible(col["name"]), "count": len(rows), "pinned": bool(col["pinned"]),
                         "examples": [clip(r["title"], 80) or "Untitled" for r in rows[:OVERVIEW_EXAMPLES]],
                     })
                 collections.sort(key=lambda c: (not c["pinned"], -c["count"], c["name"].lower()))
@@ -1370,7 +2339,7 @@ class GelliusMemoryProvider(MemoryProvider):
             "ORDER BY cc.score DESC, c.timestamp DESC LIMIT ?", (col["id"], COLLECTION_LIST_MAX + 1),
         ).fetchall()
         return json.dumps({
-            "success": True, "collection": {"id": col["id"], "name": col["name"]},
+            "success": True, "collection": {"id": col["id"], "name": visible(col["name"])},
             "count": min(len(rows), COLLECTION_LIST_MAX), "more": len(rows) > COLLECTION_LIST_MAX,
             "captures": [_capture_brief(r) for r in rows[:COLLECTION_LIST_MAX]],
         }, ensure_ascii=False)
@@ -1729,7 +2698,8 @@ def gellius_app_installed() -> bool:
         local = Path(os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local"))
         return any(p.exists() for p in (local / "Gellius" / "cortive-desktop.exe",
                                          local / "Cortive" / "cortive-desktop.exe",
-                                         local / "Gellius Data", local / "cortive-ai"))
+                                         local / "Gellius Data", local / "cortive-ai",
+                                         local / "Packages" / STORE_PACKAGE))
     if sys.platform != "darwin":
         return False
     return any(p.exists() for folder in (SYSTEM_APPLICATIONS, home / "Applications")
@@ -1858,12 +2828,16 @@ def _pipe_done(ov: Any, wait_ms: int) -> bool:
     return err == 0
 
 
+def _socket_file() -> str:
+    return "search.pipe" if sys.platform == "win32" else "search.sock"
+
+
 def default_socket_path() -> Path:
     """Where the running Gellius app listens for agent searches (see the app's agent_socket.rs):
     in its app folder, "Gellius" ("Gellius Data" on Windows) since 0.2.6, before that "Cortive"
     ("cortive-ai")."""
     # On Windows: the file holding the app's pipe name (readable only by this account).
-    return default_app_dir() / "agent" / ("search.pipe" if sys.platform == "win32" else "search.sock")
+    return default_app_dir() / "agent" / _socket_file()
 
 
 def app_search(path: Path, query: str, limit: int, timeout: float,
@@ -2059,7 +3033,8 @@ class ToolGuard:
     _ENV_FOLDER_MARKERS = tuple(
         f"{form.format(var)}{folder}"
         for var, folder in (("appdata", "gellius library"), ("localappdata", "gellius data"),
-                            ("appdata", "cortive-ai"), ("localappdata", "cortive-ai"))
+                            ("appdata", "cortive-ai"), ("localappdata", "cortive-ai"),
+                            ("userprofile", "gellius library"))
         for form in ("%{}%", "$env:{}", "${{env:{}}}")
     )
 
@@ -2074,7 +3049,11 @@ class ToolGuard:
         "appdataroamingcortive-ai", "appdatalocalcortive-ai",
         ".localsharegellius",
         ".localsharecortive",
+        "~gellius library", "$homegellius library",     # the Microsoft Store copy's library, and the
+        "localcachelocalgellius data",                  # rest of its files in the package's folder
     )
+    # C:\\Users\\<name>\\Gellius Library, whoever's.
+    _STORE_LIBRARY = re.compile(r"[a-z]:users[^:\"']{1,64}?gellius library")
     _FILE_MARKERS = ("gellius.db", "cortive.db")
 
     def _folder_markers(self) -> list[str]:
@@ -2082,7 +3061,7 @@ class ToolGuard:
         fixed = (*self._FILE_MARKERS, *self._ENV_FOLDER_MARKERS, *self._FOLDER_TAIL_MARKERS)
         if db is None:
             return list(fixed)
-        markers = {db.name.lower(), *fixed}
+        markers = {db.name.lower(), *fixed, self._flat(str(Path.home() / "Gellius Library"))}
         for folder in {db.parent, db.parent.resolve() if db.parent.exists() else db.parent}:
             markers.add(self._flat(str(folder)))
             markers.add(self._flat(str(folder).replace(str(Path.home()), "~")))
@@ -2092,7 +3071,7 @@ class ToolGuard:
         if str(tool_name or "").startswith("gellius_"):
             return None
         text = self._flat(json.dumps(args, ensure_ascii=False, default=str))
-        if any(marker in text for marker in self._folder_markers()):
+        if self._STORE_LIBRARY.search(text) or any(marker in text for marker in self._folder_markers()):
             return {"action": "block", "message": GUARD_MESSAGE}
         return None
 
@@ -2126,7 +3105,7 @@ class ToolGuard:
             for cid in [cid for cid, key in seen.items() if self._per_capture.get(cid, (None,))[0] != key]:
                 row = conn.execute(f"SELECT {', '.join(cols)} FROM captures WHERE id = ?", (cid,)).fetchone()
                 text = "\n".join(str(v or "") for v in (row or ()))
-                self._per_capture[cid] = (seen[cid], [v for v in secret_values(text) if len(v) >= MIN_GUARDED_SECRET])
+                self._per_capture[cid] = (seen[cid], [v for v in secret_values(text, sure=True) if len(v) >= MIN_GUARDED_SECRET])
         for cid in [cid for cid in self._per_capture if cid not in seen]:
             del self._per_capture[cid]
         needles: set[str] = set()
