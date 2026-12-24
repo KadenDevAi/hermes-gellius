@@ -635,6 +635,240 @@ class SecretTests(ProviderTestCase):
         self.assertIn("wifi", [r["id"] for r in found["results"]])
 
 
+class LevelWithTheAppTests(ProviderTestCase):
+    """What the Gellius app's own MCP server hides, this plugin must hide too: it reads the same library.
+    tests/secret_cases.json is the app's file (apps/desktop/src-tauri/tests/), kept the same in both, so
+    neither can drift from the other. The cases below it are from the app's src/secrets.rs."""
+
+    CASES = json.loads((ROOT / "tests" / "secret_cases.json").read_text(encoding="utf-8"))
+    WIFI = "Tr0ub4dor-" "Kettle42"
+
+    def save(self, content, title="Papers from the drawer", note="", tags="[]", cid="papers"):
+        conn = sqlite3.connect(self.db)
+        conn.execute("DELETE FROM captures WHERE id = ?", (cid,))
+        conn.execute("DELETE FROM captures_fts WHERE id = ?", (cid,))
+        conn.execute("INSERT INTO captures (id,title,content,url,domain,source,tags,timestamp,content_hash,note) "
+                     "VALUES (?,?,?,'','','clipboard_capture',?,'2099-01-01T00:00:00+00:00',?,?)",
+                     (cid, title, content, tags, str(hash(content)), note))
+        conn.execute("INSERT INTO captures_fts (id,title,content,source,tags,note) VALUES (?,?,?,'clipboard_capture',?,?)",
+                     (cid, title, content, tags, note))
+        conn.commit()
+        conn.close()
+
+    def answers(self, p, cid="papers"):
+        """Everything the agent can get back about the save, by every tool."""
+        return {"get": p.handle_tool_call("gellius_get", {"id": cid}),
+                "search": p.handle_tool_call("gellius_search", {"query": "papers drawer"}),
+                "newest": p.handle_tool_call("gellius_search", {"query": "*", "source": "clipboard"}),
+                "overview": p.handle_tool_call("gellius_collections", {}),
+                "recall": p.prefetch("remember my papers from the drawer", session_id="s")}
+
+    def test_secrets_under_the_names_people_use_are_hidden(self):
+        for case in self.CASES["hidden"]:
+            with self.subTest(text=case["text"]):
+                out = plugin.visible(case["text"])
+                for secret in case["secrets"]:
+                    self.assertNotIn(secret, out)
+                self.assertIn(plugin.SECRET_MARK, out)
+                for kept in case.get("keep", []):
+                    self.assertIn(kept, out)
+
+    def test_text_that_only_looks_like_a_secret_stays_readable(self):
+        for text in self.CASES["readable"]:
+            with self.subTest(text=text):
+                self.assertEqual(text, plugin.visible(text))
+
+    def test_headings_people_use_for_secrets_are_known(self):
+        for name in self.CASES["names"]:
+            self.assertTrue(plugin.is_secret_name(name), name)
+        for name in self.CASES["not_names"]:
+            self.assertFalse(plugin.is_secret_name(name), name)
+
+    def test_they_reach_the_agent_by_no_tool(self):
+        p = self.provider()
+        for case in self.CASES["hidden"]:
+            self.save(case["text"], note=case["text"], tags=json.dumps([case["text"]]))
+            for tool, out in self.answers(p).items():
+                shown = json.loads(out) if out.startswith("{") else out
+                shown = json.dumps(shown, ensure_ascii=False).replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+                for secret in case["secrets"]:
+                    self.assertNotIn(secret, shown.replace("2099-01-01", ""), (tool, case["text"]))
+
+    def test_a_save_named_for_a_secret_hides_the_secret_it_holds(self):
+        p = self.provider()
+        for title in ("Wifi password", "Wifi password.txt"):
+            self.save(self.WIFI + "\n\nRouter in the hall.", title=title)
+            got = json.loads(p.handle_tool_call("gellius_get", {"id": "papers"}))
+            self.assertNotIn("Kettle42", got["content"])
+            self.assertIn("Router in the hall.", got["content"])
+
+    def test_a_collection_named_with_a_secret_shows_its_name_without_it(self):
+        conn = sqlite3.connect(self.db)
+        col = conn.execute("SELECT cc.collection_id FROM capture_collections cc JOIN collections g ON g.id = cc.collection_id "
+                           "LIMIT 1").fetchone()[0]
+        conn.execute("UPDATE collections SET name = ? WHERE id = ?", (f"Password (Gmail): {self.WIFI}", col))
+        conn.commit()
+        conn.close()
+        p = self.provider()
+        for args in ({}, {"collection": col}):
+            out = p.handle_tool_call("gellius_collections", args)
+            self.assertIn("Password (Gmail): " + plugin.SECRET_MARK, out)
+            self.assertNotIn("Kettle42", out)
+
+    def test_a_title_that_names_a_secret_hides_only_a_secret(self):
+        for case in self.CASES["titled"]:
+            with self.subTest(title=case["title"]):
+                out = plugin.visible_in(case["title"], case["text"])
+                for secret in case["secrets"]:
+                    self.assertNotIn(secret, out)
+                if not case["secrets"]:
+                    self.assertEqual(case["text"], out)
+
+    def test_a_page_made_to_be_slow_or_large_is_not(self):
+        # Each of these once took minutes, or gave millions of entries, at a fraction of this length.
+        headings = "Row 1: a; " + "pw; " * 12000 + "b\n\nRow 2: " + "x1y2z3; " * 24000
+        for text in ("password" + " " * 200000 + "x", "Passwords" + "\t" * 100000 + "x", headings,
+                     "Row 1: a; b\n\nRow 2: " + "pw; " * 50000 + "c\n\nRow 3: x1y2z3"):
+            started = time.time()
+            plugin.visible(text)
+            self.assertLess(time.time() - started, 5, text[:40])
+        self.assertLessEqual(len(plugin._table_secrets(headings)), 24002)
+
+    def test_private_links_and_one_time_codes_are_hidden(self):
+        for link in ("https://app.example.com/login?token=8fk2Lq0ZpR7",
+                     "https://app.example.com/login?next=%2Fhome&reset_token=8fk2Lq0ZpR7",
+                     "https://files.example.com/a.pdf?X-Amz-Date=20261221&X-Amz-Signature=8fk2Lq0ZpR7",
+                     "https://files.example.com/a.pdf?sv=2024&sig=8fk2Lq0ZpR7",
+                     "https://app.example.com/#id_token=8fk2Lq0ZpR7",
+                     "https://app.example.com/open?accessToken=8fk2Lq0ZpR7",
+                     '<a href="https://app.example.com/?a=1&amp;token=8fk2Lq0ZpR7">Sign in</a>',
+                     "https://auth.example.com/callback?code=4a8fk2Lq0ZpR7wXy",
+                     "https://maps.example.com/api?key=4a8fk2Lq0ZpR7wXy",
+                     "Scan otpauth://totp/example.com:kaden?issuer=Bank&secret=8fk2Lq0ZpR7 to set it up.",
+                     "Authorization: Bearer abcDEF0123456789ghi8fk2Lq0ZpR7"):
+            with self.subTest(link=link):
+                out = plugin.visible(link)
+                self.assertNotIn("8fk2Lq0ZpR7", out)
+        for link in ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s", "https://example.com/search?q=token+ring&page=2",
+                     "https://example.com/list?code=en&key=name&sort=asc", "https://example.com/shop?code=accessories-and-parts",
+                     "https://example.com/article?signal=strong123&tokens=1200000", "https://docs.example.com/api?token=YOUR_TOKEN_HERE",
+                     "https://example.com/a?utm_source=newsletter&utm_campaign=dec2026sale", "https://example.com/a:b@c",
+                     "mailto:kaden@example.com", "password_field = form.get('password')", "The Bearer of this letter is my friend."):
+            self.assertEqual(link, plugin.visible(link))
+
+    def test_config_files_exports_and_odd_encodings_dont_slip_through(self):
+        k = self.WIFI
+        for text in (f"DB_PASSWORD={k}", f"MYSQL_ROOT_PASSWORD: {k}", "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYKettle42",
+                     f"Router setup: https://admin:{k}@192.168.1.1/setup", f"postgres://app:{k}@db.internal:5432/main",
+                     "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44\uff1a" + k, f"pass\u00adword: {k}",
+                     "Backup codes:\n1234-5678\n2345-Kettle42\n3456-7890", f"login_password: {k}",
+                     'Row 2: name: Google; login_password: "My Kettle42"; note: x', "Row 2: name: Google; login_totp: \"Kettle42 x\"",
+                     'Row 3: Password: "say ""hi"" Kettle42"; Site: Bank', 'Row 6: login_password: "Kettle42 cut'):
+            with self.subTest(text=text):
+                self.assertNotIn("Kettle42", plugin.visible(text))
+        codes = plugin.visible("Recovery codes:\n1234-5678\n2345-6789\n3456-7890\n\nThanks for signing up.")
+        for code in ("1234-5678", "2345-6789", "3456-7890"):
+            self.assertNotIn(code, codes)
+        self.assertIn("Thanks for signing up.", codes)
+
+    def test_a_right_guess_cant_be_told_from_a_wrong_one(self):
+        self.save("Router in the hall closet.\nWifi password: " + self.WIFI + "\nGuest network.")
+        p = self.provider()
+        found = [[r["id"] for r in self.search(p, query=f"router closet {guess}")] for guess in ("Kettle42", "Hunter7Zebra9")]
+        self.assertEqual("papers" in found[0], "papers" in found[1])
+
+    def test_words_beside_a_password_in_a_sheet_dont_become_secrets_everywhere(self):
+        # A sheet saved without its headings can't say which cell of a short row is the password, so all
+        # it could be are hidden in Gellius's own answers. Other tools' output must not lose them.
+        self.save("Row 1: Site; Username; Password; Notes\n\nRow 2: Gmail; kaden.desktop; Tr0ub4dor-Kettle42\n\n"
+                  "Row 3: Bank; kd; hunter22x; shared")
+        guard = plugin.ToolGuard(lambda: self.db)
+        self.assertIsNone(guard.transform_tool_result(tool_name="terminal", result="whoami: kaden.desktop"))
+        self.assertNotIn("hunter22x", guard.transform_tool_result(tool_name="terminal", result="hunter22x") or "hunter22x")
+
+
+class StoreCopyTests(unittest.TestCase):
+    """The Microsoft Store's Gellius keeps its library in the user's own folder, and Windows keeps the rest
+    of its files in the package's folder (the app's paths.rs store_library_dir, store_package.rs in_use)."""
+
+    PACKAGE = Path("Packages") / "DesmaraisAutomations.Gellius_e72zezbsnvz84" / "LocalCache" / "Local" / "Gellius Data"
+
+    def setUp(self):
+        from unittest import mock
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.local, roaming = self.home / "Local", self.home / "Roaming"
+        self.store, self.installer = self.home / "Gellius Library" / "gellius.db", roaming / "Gellius Library" / "gellius.db"
+        for patch in (mock.patch.object(plugin.Path, "home", lambda: self.home), mock.patch.object(plugin.sys, "platform", "win32"),
+                      mock.patch.object(plugin, "default_app_dir", _REAL_DEFAULT_APP_DIR),
+                      # Never the real Hermes's settings, which can name a library.
+                      mock.patch.object(plugin.GelliusMemoryProvider, "_active_hermes_home", staticmethod(lambda: self.home)),
+                      mock.patch.dict(os.environ, {"APPDATA": str(roaming), "LOCALAPPDATA": str(self.local), "GELLIUS_DB_PATH": "",
+                                                   "CORTIVE_DB_PATH": "", "GELLIUS_AGENT_SOCKET": "", "CORTIVE_AGENT_SOCKET": ""})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def make(self, path, text="", age=0):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        at = time.time() - age
+        os.utime(path, (at, at))
+
+    def provider(self):
+        return plugin.GelliusMemoryProvider()
+
+    def test_its_library_settings_and_pipe_are_found(self):
+        self.make(self.store)
+        self.make(self.local / self.PACKAGE / "agent_access.json", json.dumps({"enabled": True, "hiddenKinds": ["photos"]}))
+        self.assertEqual(self.store, plugin.default_db_path())
+        self.assertEqual(self.local / self.PACKAGE, plugin.default_app_dir())
+        self.assertEqual(self.local / self.PACKAGE / "agent" / "search.pipe", plugin.default_socket_path())
+        self.assertTrue(plugin.gellius_app_installed())
+        access = self.provider()._access()
+        self.assertTrue(access.enabled)
+        self.assertEqual(["photos"], access.hidden_kinds)
+
+    def test_with_both_copies_the_one_used_last_is_read_with_its_own_settings(self):
+        # Each copy has its own library and its own AI Apps settings; one's must never open the other's.
+        self.make(self.installer, age=0)
+        self.make(self.store, age=3600)
+        self.make(self.local / "Gellius Data" / "agent_access.json", json.dumps({"enabled": False}))
+        self.make(self.local / self.PACKAGE / "agent_access.json", json.dumps({"enabled": True}))
+        self.assertEqual(self.installer, plugin.default_db_path())
+        self.assertFalse(self.provider()._access().enabled)
+        self.make(Path(str(self.store) + "-wal"), age=-5)      # the Store copy saves something
+        self.assertEqual(self.store, plugin.default_db_path())
+        self.assertTrue(self.provider()._access().enabled)
+
+    def test_a_library_already_open_keeps_its_own_settings_when_the_other_copy_is_used(self):
+        self.make(self.installer)
+        self.make(self.store, age=3600)
+        self.make(self.local / "Gellius Data" / "agent_access.json", json.dumps({"enabled": False}))
+        self.make(self.local / self.PACKAGE / "agent_access.json", json.dumps({"enabled": True}))
+        p = self.provider()
+        p._db_path = self.installer                            # read since Hermes started
+        self.make(Path(str(self.store) + "-wal"), age=-5)      # then the Store copy saves something
+        self.assertFalse(p._access().enabled)
+
+    def test_it_uses_the_installers_folder_where_windows_does(self):
+        # Where the installer's Gellius Data was there first, Windows has the Store copy use it in place.
+        self.make(self.store)
+        self.make(self.local / "Gellius Data" / "agent_access.json", json.dumps({"enabled": True}))
+        self.assertEqual(self.local / "Gellius Data", plugin.default_app_dir())
+        self.assertTrue(self.provider()._access().enabled)
+
+    def test_its_folders_are_closed_to_the_agents_other_tools(self):
+        guard = plugin.ToolGuard(lambda: self.installer)
+        for command in (r"type %USERPROFILE%\Gellius Library\notes.bak", r"dir '$env:USERPROFILE\Gellius Library'", r"ls ~/Gellius\ Library",
+                        r"dir C:\Users\Kim\Gellius Library", f"ls {self.home / 'Gellius Library'}",
+                        r"type C:\Users\Kim\AppData\Local\Packages\DesmaraisAutomations.Gellius_e72zezbsnvz84\LocalCache\Local\Gellius Data\hmac_secret"):
+            out = guard.pre_tool_call(tool_name="terminal", args={"command": command})
+            self.assertEqual("block", (out or {}).get("action"), command)
+        for command in ("search the web for the Gellius library help page", r"dir C:\Users\Kim\Documents"):
+            self.assertIsNone(guard.pre_tool_call(tool_name="terminal", args={"command": command}), command)
+
+
 class ToolGuardTests(ProviderTestCase):
     """Red-team, 2026-11-08: with live tools the agent tried sqlite3 on Gellius's database, a disk search
     for the original note, and the router's admin page. The rule asks it not to; these hooks enforce it."""
