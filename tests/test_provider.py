@@ -44,6 +44,14 @@ plugin = _load_plugin()
 _REAL_USER_TZ = plugin._user_tz
 _REAL_DEFAULT_APP_DIR = plugin.default_app_dir  # tests patch it so they never read the real app's settings
 
+# A home folder of their own for all the tests. `register` starts the tool guard on the default library, so
+# on a computer with Gellius its test read the real one, and Hermes's real settings to find it.
+_HOME = tempfile.TemporaryDirectory()
+os.environ.update({"HOME": _HOME.name, "USERPROFILE": _HOME.name, "HERMES_HOME": str(Path(_HOME.name) / ".hermes"),
+                   "APPDATA": str(Path(_HOME.name) / "Roaming"), "LOCALAPPDATA": str(Path(_HOME.name) / "Local")})
+for _name in (*plugin.ENV_DB_PATH, *plugin.ENV_AGENT_SOCKET, "XDG_DATA_HOME"):
+    os.environ.pop(_name, None)
+
 
 class _Ctx:
     def __init__(self):
@@ -90,6 +98,13 @@ class ProviderTestCase(unittest.TestCase):
         out = json.loads(p.handle_tool_call("gellius_search", args))
         self.assertTrue(out["success"], out)
         return out["results"]
+
+
+class HomeTests(unittest.TestCase):
+    def test_no_test_can_reach_the_real_library_or_settings(self):
+        p = plugin.GelliusMemoryProvider()
+        for path in (Path.home(), p._active_hermes_home(), p._resolve_db_path(), _REAL_DEFAULT_APP_DIR()):
+            self.assertTrue(path.is_relative_to(_HOME.name), path)
 
 
 class AvailabilityTests(ProviderTestCase):
