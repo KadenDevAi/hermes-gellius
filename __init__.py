@@ -573,7 +573,7 @@ _QUOTED_CELL = re.compile(
     r'(?m)(?:^|; |: )(?P<name>[^:;\n"]{1,100}):?: (?P<quoted>"(?P<value>(?:[^"\n]|"")*)(?:"|$))')
 _CREDENTIAL_PAIR = re.compile(
     r"(?i)(?<![\w])(?:login|logins|credentials|creds|router[ \t]+admin|admin|account|username|user|wi-?fi)"
-    r"[ \t]*:[ \t]*[^\s/]+[ \t]+/[ \t]+(?P<value>[^\s,;|]{4,})")
+    r"[ \t]*:[ \t]*[^\s/]{1,300}[ \t]+/[ \t]+(?P<value>[^\s,;|]{4,})")      # (without an end, "user:user:..." takes minutes)
 _CARD_NUMBER = re.compile(r"(?<![\w./:=#?&-])(?:\d[ -]?){12,18}\d(?![\w./-])")
 _URL_CREDENTIALS = re.compile(r"://[^/\s:@]+:(?P<value>[^/\s@]+)@")
 _LINK_SECRET = re.compile(
@@ -616,8 +616,8 @@ def _luhn(digits: str) -> bool:
 # ("Password/PIN"), what it is for ("Password for Gmail"). Read the same way in a line of text,
 # a table's heading and a cell.
 
-_CORE = re.compile(
-    r"(?i)(?P<list>(?:seed|recovery|secret|backup)[ _-](?:phrase|words?|codes?)|mnemonic)"
+_CORE_WORDS = (
+    r"(?P<list>(?:seed|recovery|secret|backup)[ _-](?:phrase|words?|codes?)|mnemonic)"
     r"|(?P<pw>pass[ _-]?(?:word|code|phrase)s?|pass?wo?r?ds?|p/?words?|pwds?|psw|pw|p/w"
     r"|(?:wi-?fi|wlan|network|wireless|security|wpa[23]?|wep)[ _-]key"
     r"|passw(?:o|ö)rt(?:er)?|kennw(?:o|ö)rt(?:er)?|mots?[ -]de[ -]passe|contrase(?:ñ|n)as?|senhas?|wachtwoord(?:en)?"
@@ -633,8 +633,12 @@ _CORE = re.compile(
     r"|puerta|acceso|alarma|garaje|seguridad|porta|acesso|garagem|seguran[cç]a)"
     r"|(?:haus)?(?:t[uü]r|tor|deur|poort|zugangs|toegangs|sicherheits|beveiligings|garagen|alarm)-?codes?)"
     r"|(?P<pass>pass|claves?)")
+_CORE = re.compile("(?i)" + _CORE_WORDS)
 # Words that may run into a password's name with nothing between ("Gmailpasswort", "userPassword").
-_GLUED = re.compile(r"(?i)^(?:pass(?:word|code|phrase)|passw|kennw|wachtw)")
+_GLUED_WORDS = r"pass(?:word|code|phrase)|passw|kennw|wachtw"
+_GLUED = re.compile("(?i)" + _GLUED_WORDS)
+# `_CORE` where `_starts_name` can allow it, several times as fast as trying it at every letter.
+_CORE_START = re.compile(r"(?i)(?:(?<![^\W_])|(?=" + _GLUED_WORDS + "))(?:" + _CORE_WORDS + ")")
 
 _BRACKET = re.compile(r"[ \t]*(?:\((?P<a>[^()\n]{1,40})\)|\[(?P<b>[^\[\]\n]{1,40})\]|#|№)")
 _NUMBERING = re.compile(r"[0-9]{1,3}(?![^\W_])")
@@ -649,6 +653,7 @@ _CELL_EDGE = re.compile(r"[ \t]*(?:[*`~_]{1,3}[ \t]*)?(?:\||\t)[ \t]*")
 _DASH = re.compile(r"[ \t]+(?:--?|–|—)>?[ \t]+")
 _IS = re.compile(r"(?i)[ \t]+(?:is|are|ist|est|es|é|=)(?:[ \t]*:)?[ \t]+")
 _VALUE = re.compile(r"(?P<mark>(?:[*`~_]{1,3}[ \t]+)?[*`~_]{0,3})(?P<v>\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s,;|]{1,256})")
+_REST_OF_VALUE = re.compile(r"[^\s,;|]*")
 _ITEM = re.compile(r"[ \t|*]*(?:[-*•–+][ \t]+|[0-9]{1,2}[.)][ \t]*)?(?:\[[ xX]?\][ \t]*)?")
 _LISTED = re.compile(r"(?P<n>[^:=|\t\n]{1,40}?)(?P<s>[ \t*`_]*[:=|\t][ \t*`_]*|[ \t]+(?:-|–|—|->|→)[ \t]+|[ \t]+)(?P<v>[^\s,;|]{1,256})[ \t*`_|]*")
 _MORE_VALUES = re.compile(r"(?i)(?:[ \t]*[,&+/][ \t]*|[ \t]+(?:and|or|und|oder|et|ou|y|e|o|en|of)[ \t]+)(?P<v>[^\s,;|]{3,256})")
@@ -656,8 +661,8 @@ _SLASH_VALUE = re.compile(r"[ \t]+/[ \t]+(?P<v>[^\s,;|]{3,256})")
 _DIGIT_GROUPS = re.compile(r"(?:[ -][0-9]{1,4}){1,5}(?![^\W_])")
 _DIGITS = re.compile(r"[#*]{0,2}[0-9](?:[ -]?[0-9]){3,11}[#*]?")
 _CODE_VALUE = re.compile(r"[#*]{0,2}[A-Za-z]?[0-9][0-9-]{2,}[A-Za-z]?[#*]?")
-_UNIT_WORDS = (r"(?i)[ \t]*(?:@[ \t]*)?(?:o\.?c\b|(?:mm|cm|m|in|inch|inches|ft|feet|kg|g|lbs?|psi|k?pa|m?v|volts?|m?a|amps?|m?hz|years?|days?"
-               r"|minutes?|hours?|pages?|items?|people|steps?|edition|version|series|total|lg|long|dia|diam|galv|galvanized)\b|%)")
+_UNIT_WORDS = (r"(?i)[ \t]*(?:@[ \t]*)?(?:o\.?c\b|(?:mm|cm|m|in|inch|inches|ft|feet|kg|g|lbs?|psi|k?pa|m?v|volts?|m?a|amps?|m?hz|ohms?|Ω|k?baud|[kmg]?bps"
+               r"|rpm|[pnuμ]f|years?|days?|minutes?|hours?|pages?|items?|people|steps?|edition|version|series|total|lg|long|dia|diam|galv|galvanized)\b|%)")
 _SAID_CODE = re.compile(r"#?(?P<v>[0-9]{4,8})[#*]?[.!?]?(?=[\s,;)|\"']|$)(?!" + _UNIT_WORDS[4:] + ")", re.I)
 # "Lock combination is 12-34-56"; the three digits on a card.
 _SAID_COMBINATION = re.compile(r"(?P<v>[0-9]{1,2}(?:-[0-9]{1,2}){2,3})(?![^\W_]|-)")
@@ -995,8 +1000,9 @@ def _named_value(text: str, name: _Name, core: re.Match, at: int, sep: str) -> O
         ok = ok and not (name.several and value[0].isalpha()) and not (rest and _YEAR.fullmatch(value)) and not _UNIT_AFTER.match(text, end)
     elif name.kind == "pin":
         # A connector's pins have numbers too, so a longer name needs a PIN's four digits.
-        ok = _digits(value) and (name.about < 2 or _capital_pin(text, name, core)) and not _UNIT_AFTER.match(text, end) \
-            and not _postal_pin(name, value)
+        ok = _plausible(name, value) and (name.about < 2 or _capital_pin(text, name, core)) and not _UNIT_AFTER.match(text, end) \
+            and not _postal_pin(name, value) \
+            and not (name.tail and "-" in value and sum(c.isdigit() for c in value) > 8)      # "PIN No.: 04512-0123": a parcel of land's
         if name.core.lower().endswith("ins") and (name.core.isupper() or not _whose_pin(text[max(0, core.start() - 40):core.start()])):
             ok = False      # "Pinterest pins: 1200", "PINS: 1200"
         ok = ok or (not name.several and not name.tail and len(value) >= 3 and any(c.isdigit() for c in value)
@@ -1011,7 +1017,7 @@ def _named_value(text: str, name: _Name, core: re.Match, at: int, sep: str) -> O
     if not ok or (sep == "dots" and not _plausible(name, value)):
         return None
     if m.end("v") - m.start("v") >= 256 and not quoted:
-        end = m.end("v") + len(re.match(r"[^\s,;|]*", text[m.end("v"):]).group(0))
+        end = _REST_OF_VALUE.match(text, m.end("v")).end()
     if name.kind == "pw" and not quoted and re.fullmatch(r"[a-z]+", raw):
         tail = _PASSPHRASE_TAIL.match(text, end)
         if tail:
@@ -1104,7 +1110,7 @@ def _named_secrets(text: str) -> list[tuple[int, int]]:
     found: list[tuple[int, int]] = []
     at = 0
     while True:
-        core = _CORE.search(text, at)
+        core = _CORE_START.search(text, at)
         if not core:
             return found
         at = core.end()
@@ -1171,7 +1177,8 @@ def _sure_digits(text: str, name: _Name, core: re.Match, m: re.Match, said_is: b
     if said_is:
         return True
     if name.kind == "code":
-        return _AFTER_CODE.match(text, m.end("v")) is not None
+        # "National Fire Alarm Code 2013, chapter 14": an edition.
+        return not _YEAR.fullmatch(m.group("v")) and _AFTER_CODE.match(text, m.end("v")) is not None
     if name.kind != "pin" or whose:
         return True
     if name.numbered and _whose_pin(text[max(0, core.start() - 40):core.start()]):
@@ -1451,10 +1458,14 @@ def _secret_spans(text: str, sure: bool = False) -> list[tuple[int, int]]:
         named = name is not None and not (name.kind == "pin" and name.tail and not _digits(value))
         if value and (named or _STORED_NAME.search(m.group("name").strip())):
             spans.append(m.span("quoted"))
-    for m in _LABELLED.finditer(text):
+    m = _LABELLED.search(text)
+    while m:
         span = _labelled_value_span(text, m)
         if span:
             spans.append(span)
+        # The value can be a label too ("DB_key: password" over "Kettle42"), so it's read again, which the
+        # app doesn't do; not a long one, or a page of labels run together would take time with its square.
+        m = _LABELLED.search(text, m.end("label") if m.end() - m.end("label") <= 100 else m.end())
     spans += _named_secrets(text)
     spans += _table_secrets(text, sure)
     for m in _CREDENTIAL_PAIR.finditer(text):
@@ -1473,6 +1484,10 @@ def _secret_spans(text: str, sure: bool = False) -> list[tuple[int, int]]:
         if 13 <= len(digits) <= 19 and len(set(digits)) > 1 and _luhn(digits):
             spans.append(m.span())
     spans += [m.span() for m in _US_SSN.finditer(text)]
+    return _merged(spans)
+
+
+def _merged(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     merged: list[tuple[int, int]] = []
     for start, end in sorted(spans):
         if merged and start <= merged[-1][1]:
@@ -1533,8 +1548,9 @@ def _single_value_span(text: str, m: re.Match) -> Optional[tuple[int, int]]:
         return (start, end) if len(value) >= 3 and any(c.isdigit() for c in value) else None
     if m.group("space") is not None:
         # "Password policy: ...", "Enter your password again.": the mark ends a word, not a password.
+        # "Recovery codes updated:" can still have the codes on the lines below.
         word = value.rstrip(".:?").lower()
-        ordinary = word in _ORDINARY or _NOT_A_NAME.match(word) is not None
+        ordinary = not _LIST_LABEL.match(label) and (word in _ORDINARY or _NOT_A_NAME.match(word) is not None)
         return (start, end) if _random_looking(value.rstrip(".:?") if ordinary else value) else None
     if m.group("is") is not None and (len(value) < 6 or value.lower().strip(".") in _NOT_A_PASSWORD):
         return None
@@ -1563,56 +1579,109 @@ def _normalized(text: Any) -> str:
     return _without_invisible(unicodedata.normalize("NFKC", _without_invisible(str(text or ""))))
 
 
-def hide_secrets(text: str) -> tuple[str, int]:
-    """Replace things that look like passwords, PINs, card numbers, API keys, tokens and private
-    keys. Captured clipboard text can hold them, and anything returned here goes to the agent's model."""
-    spans = _secret_spans(text)
+def _masked(text: str, spans: list[tuple[int, int]]) -> str:
+    """``text`` with its secrets replaced. Captured clipboard text can hold them, and anything a tool
+    returns goes to the agent's model."""
     out: list[str] = []
     at = 0
     for start, end in spans:
         out += [text[at:start], SECRET_MARK]
         at = end
-    return "".join(out) + text[at:], len(spans)
+    return "".join(out) + text[at:]
+
+
+def _read(text: Any, sure: bool = False) -> tuple[str, list[tuple[int, int]]]:
+    """``text`` as the agent may see it (`_normalized`), and where the secrets in it are. Folding a
+    character can also spoil a secret (the "…" in "password: Kettle42…" becomes the three dots of an
+    example), so a text it changes is read as it was too, and what either reading finds is hidden."""
+    plain = _without_invisible(str(text or ""))
+    folded = _normalized(plain)
+    spans = _secret_spans(folded, sure)
+    if folded != plain:
+        spans = _merged(spans + _folded_spans(plain, _secret_spans(plain, sure)))
+    return folded, spans
+
+
+def _folded_spans(plain: str, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Where ``spans`` of ``plain`` are once it is folded, which can change its length."""
+    now: dict[int, int] = {}
+    at = folded = 0
+    for cut in sorted({cut for span in spans for cut in span}):
+        folded += len(_normalized(plain[at:cut]))
+        at = cut
+        now[cut] = folded
+    return [(now[start], now[end]) for start, end in spans]
+
+
+def _under_title(title: Any, text: str, sure: bool = False) -> list[tuple[int, int]]:
+    """The secrets in a save's ``text`` when its title, if that names one, is read as the line above."""
+    name = _secret_title(title, text)
+    if name is None:
+        return []
+    above = len(name) + 1
+    return [(max(start, above) - above, end - above)
+            for start, end in _secret_spans(f"{name}\n{text}", sure) if end > above]
+
+
+def _read_save(title: Any, content: Any, note: Any, sure: bool = False) -> tuple[str, list[tuple[int, int]]]:
+    """A save's title, text and note, one under the other, as `_read` gives them. What each hides on its
+    own is hidden too: a label at the end of one ("Wifi password") takes the first word of the next for
+    its value, which can be a label itself ("password Kettle42")."""
+    text, spans = _read(f"{title or ''}\n{content or ''}\n{note or ''}", sure)
+    title, own = _read(title, sure)
+    note, noted = _read(note, sure)
+    at = len(title) + 1
+    end = len(text) - len(note) - 1
+    spans = spans + own + [(s + end + 1, e + end + 1) for s, e in noted]
+    # The text is most of it, so it's read again only when what's around it can change how it reads.
+    if note or "Row " in title or _CORE.search(title):
+        spans += [(s + at, e + at) for s, e in _read(content, sure)[1] + _under_title(title, text[at:end], sure)]
+    return text, _merged(spans)
+
+
+def _values(text: str, spans: list[tuple[int, int]]) -> list[str]:
+    """The secrets themselves, longest first: for hiding them in a fragment of ``text`` (a search
+    excerpt, the first lines) that may have cut away the label that gives them away."""
+    return sorted({text[s:e] for s, e in spans if e - s >= 3}, key=len, reverse=True)
 
 
 def secret_values(text: Any, sure: bool = False) -> list[str]:
-    """The secrets themselves, longest first: for hiding them in a fragment of ``text`` (a search
-    excerpt, the first lines) that may have cut away the label that gives them away. With `sure`,
-    without the cells of a sheet that are only near where a password must be."""
+    """The secrets in ``text`` (see `_values`). With `sure`, without the cells of a sheet that are only
+    near where a password must be."""
     text = str(text or "")
-    return sorted({text[s:e] for s, e in _secret_spans(text, sure) if e - s >= 3}, key=len, reverse=True)
+    return _values(text, _secret_spans(text, sure))
 
 
 def scrub(fragment: Any, values: list[str]) -> str:
     """``fragment`` with every secret from ``values`` hidden, including a secret cut in two at
     either end of the fragment, then the usual `visible` cleaning."""
-    out = str(fragment or "")
+    out = _normalized(fragment)
     for v in values:
         out = out.replace(v, SECRET_MARK)
     for v in values:
         head = out.lstrip("…. \t\r\n")
-        for k in range(len(v) - 1, 2, -1):
+        for k in range(min(len(v) - 1, len(head)), 2, -1):
             if head.startswith(v[-k:]):
                 cut = len(out) - len(head)
                 out = out[:cut] + SECRET_MARK + out[cut + k:]
                 break
         tail = out.rstrip("…. \t\r\n")
-        for k in range(len(v) - 1, 2, -1):
+        for k in range(min(len(v) - 1, len(tail)), 2, -1):
             if tail.endswith(v[:k]):
                 out = out[:len(tail) - k] + SECRET_MARK + out[len(tail):]
                 break
     return visible(out)
 
 
-def secret_only_terms(terms: list[str], text: Any) -> list[str]:
+def secret_only_terms(terms: list[str], text: str, spans: list[tuple[int, int]]) -> list[str]:
     """Search terms that would confirm a guessed password ("is my wifi password Kettle42?"): found only
-    inside this capture's hidden secrets, or password-like (letters and digits) and not seen in it at all,
+    inside a save's hidden secrets, or password-like (letters and digits) and not seen in it at all,
     so a wrong guess gets the same answer as a right one. Such a capture is left out of the results."""
-    values = secret_values(text)
+    values = _values(text, spans)
     if not values:
         return []
     secret_tokens = {t for v in values for t in _TOKEN_RE.findall(v.lower())}
-    shown = set(_TOKEN_RE.findall(hide_secrets(str(text or ""))[0].lower()))
+    shown = set(_TOKEN_RE.findall(_masked(text, spans).lower()))
 
     def guess(t: str) -> bool:
         return any(c.isalpha() for c in t) and any(c.isdigit() for c in t)
@@ -1621,30 +1690,30 @@ def secret_only_terms(terms: list[str], text: Any) -> list[str]:
         s == t or (len(t) >= 4 and (s.startswith(t) or t in s)) for s in secret_tokens))]
 
 
-def _capture_text(conn: sqlite3.Connection, capture_id: str) -> str:
-    """Title, text and note of one capture (older libraries have no note column)."""
+def _read_capture(conn: sqlite3.Connection, capture_id: str) -> tuple[str, list[tuple[int, int]]]:
+    """`_read_save` of one capture (older libraries have no note column)."""
     cur = conn.execute("SELECT * FROM captures WHERE id = ?", (capture_id,))
     row = cur.fetchone()
     if row is None:
-        return ""
+        return "", []
     cols = [d[0] for d in cur.description]
-    return "\n".join(str(row[cols.index(c)] or "") for c in ("title", "content", "note") if c in cols)
+    return _read_save(*(row[cols.index(c)] if c in cols else "" for c in ("title", "content", "note")))
 
 
 def _capture_secrets(conn: sqlite3.Connection, capture_id: str) -> list[str]:
     """The secrets anywhere in a capture, for hiding them in an excerpt of it."""
-    return secret_values(_capture_text(conn, capture_id))
+    return _values(*_read_capture(conn, capture_id))
 
 
 def _matches_a_secret(conn: sqlite3.Connection, capture_id: str, terms: list[str]) -> bool:
     """True when some search term is found in this capture only inside a hidden secret."""
-    return bool(secret_only_terms(terms, _capture_text(conn, capture_id)))
+    return bool(secret_only_terms(terms, *_read_capture(conn, capture_id)))
 
 
 def visible(text: Any) -> str:
     """Text safe to hand to the agent: invisible characters removed and look-alike letters folded
     (captured pages can use them to hide instructions, or a label), then secrets hidden."""
-    return hide_secrets(_normalized(text))[0]
+    return _masked(*_read(text))
 
 
 def _secret_title(title: Any, text: str) -> Optional[str]:
@@ -1660,12 +1729,10 @@ def _secret_title(title: Any, text: str) -> Optional[str]:
 
 
 def visible_in(title: Any, text: Any) -> str:
-    """`visible` text of a save called `title`: its name is read as the line above."""
-    text = _normalized(text)
-    name = _secret_title(title, text)
-    if name is None:
-        return hide_secrets(text)[0]
-    return hide_secrets(f"{name}\n{text}")[0].removeprefix(name).removeprefix("\n")
+    """`visible` text of a save called `title`. A save named for a secret is read under its name as well
+    as on its own: a title can only add to what is hidden."""
+    text, spans = _read(text)
+    return _masked(text, _merged(spans + _under_title(title, text)))
 
 
 def quoted(text: Any, limit: int) -> str:
@@ -2449,8 +2516,6 @@ class GelliusMemoryProvider(MemoryProvider):
         pool = max(limit * 6, 40)
         with closing(self._open(busy_ms)) as conn:
             terms, fixed = _correct_spelling(conn, terms)
-            if fixed:
-                info["spelling"] = fixed
             filters, extra = self._filters(conn, source, since_days, info, dates)
             rows = self._candidates(conn, terms, filters, extra, pool)
             if not rows:
@@ -2458,6 +2523,10 @@ class GelliusMemoryProvider(MemoryProvider):
             coverage = self._term_coverage(conn, terms, {r["_rowid"]: r["id"] for r in rows})
             results = self._rank(rows, terms, coverage, now, limit=limit, min_coverage=min_coverage)
             results = [r for r in results if not _matches_a_secret(conn, r["id"], terms)]
+            if fixed:
+                # Told only of a word these results show: the index has the words of hidden secrets too.
+                shown = "\n".join(_masked(*_read_capture(conn, r["id"])).lower() for r in results)
+                info["spelling"] = {term: word for term, word in fixed.items() if word in shown}
             self._add_excerpts(conn, results, terms)
         for r in results:
             r["match"] = "words"
@@ -3104,8 +3173,13 @@ class ToolGuard:
             seen = {row[0]: tuple(row[1:]) for row in conn.execute(f"SELECT id, timestamp, {', '.join(key)} FROM captures")}
             for cid in [cid for cid, key in seen.items() if self._per_capture.get(cid, (None,))[0] != key]:
                 row = conn.execute(f"SELECT {', '.join(cols)} FROM captures WHERE id = ?", (cid,)).fetchone()
-                text = "\n".join(str(v or "") for v in (row or ()))
-                self._per_capture[cid] = (seen[cid], [v for v in secret_values(text, sure=True) if len(v) >= MIN_GUARDED_SECRET])
+                saved = [str(dict(zip(cols, row or ())).get(c) or "") for c in ("title", "content", "note")]
+                values = _values(*_read_save(*saved, sure=True))
+                whole = "\n".join(saved)
+                # Other tools show a secret as it was saved, before its characters were folded.
+                if _normalized(whole) != whole and (len(values) > 1000 or any(v not in whole for v in values)):
+                    values += secret_values(whole, sure=True)
+                self._per_capture[cid] = (seen[cid], [v for v in values if len(v) >= MIN_GUARDED_SECRET])
         for cid in [cid for cid in self._per_capture if cid not in seen]:
             del self._per_capture[cid]
         needles: set[str] = set()
