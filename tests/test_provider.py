@@ -739,6 +739,196 @@ class LevelWithTheAppTests(ProviderTestCase):
                 if not case["secrets"]:
                     self.assertEqual(case["text"], out)
 
+    # The app's cases (tests/agent_tools.rs, a_title_does_not_uncover_a_labelled_secret).
+    UNDER_A_TITLE = [
+        ("A note", "Password: SUMMER_HOUSE", "SUMMER_HOUSE"),
+        ("Wifi password", "Password: SUMMER_HOUSE", "SUMMER_HOUSE"),
+        ("Wifi password.txt", "Password: 200x50", "200x50"),
+        ("Wifi password", "Password: 12345days", "12345days"),
+        ("Passwords", "Password: voir le bureau 9", "voir"),
+        ("Wifi password", "Password:\nSUMMER_HOUSE", "SUMMER_HOUSE"),
+        ("Wifi password", "password Kettle42", "Kettle42"),
+        ("Wifi password.txt", "pw Kettle42", "Kettle42"),
+        ("Wifi password", "Password Kettle42\nNetwork Maple5G", "Kettle42"),
+        ("Password", "passcode Kettle42", "Kettle42"),
+        ("A note", "Recovery codes updated:\nabcd-1234\nefgh-5678", "1234"),
+        ("Wifi password", "Password: 200x50\nand more", "200x50"),
+    ]
+
+    def test_a_title_does_not_uncover_a_labelled_secret(self):
+        p = self.provider()
+        for title, text, secret in self.UNDER_A_TITLE:
+            # The tags are what the search words find, so that the title and the text stay as they are.
+            self.save(text, title=title, tags='["papers from the drawer"]')
+            answers = self.answers(p)
+            self.assertIn("papers", [r["id"] for r in json.loads(answers["search"])["results"]], title)
+            self.assertIn("(clipboard_capture, id papers)", answers["recall"], title)
+            for tool, out in answers.items():
+                with self.subTest(tool=tool, title=title, text=text):
+                    self.assertNotIn(secret, out)
+
+    def test_an_excerpt_cut_after_the_label_hides_it_under_such_a_title_too(self):
+        # The excerpt shows words around the match, so it can start between "password" and what it is.
+        p = self.provider()
+        for title in ("Wifi password", "Passwords.txt"):
+            for gap in range(36, 50):
+                self.save(f"pw Kettle42 {' '.join(f'word{i}' for i in range(gap))} zanzibar closet", title=title)
+                for out in (p.handle_tool_call("gellius_search", {"query": "zanzibar closet"}),
+                            p.prefetch("remember my zanzibar closet", session_id="s")):
+                    self.assertIn("papers", out)
+                    self.assertNotIn("Kettle42", out, (title, gap))
+
+    def test_a_search_does_not_confirm_a_secret_under_such_a_title(self):
+        p = self.provider()
+        for title, text, secret in self.UNDER_A_TITLE[1:5] + self.UNDER_A_TITLE[6:10]:
+            self.save(text, title=title)
+            for query in (secret, "wifi password " + secret):
+                with self.subTest(title=title, text=text, query=query):
+                    self.assertNotIn("papers", [r["id"] for r in self.search(p, query=query)])
+
+    def test_a_near_guess_is_not_corrected_to_the_secret(self):
+        # "Did you mean ..." comes from every word in the library's index, hidden ones too.
+        self.save("Wifi password: marmalade\nThe router is in the hallway.")
+        p = self.provider()
+        for query in ("marmelade", "papers marmelade"):
+            self.assertNotIn("marmalade", p.handle_tool_call("gellius_search", {"query": query}))
+        self.assertEqual({"halway": "hallway"}, json.loads(p.handle_tool_call("gellius_search", {"query": "halway"}))["spelling_corrected"])
+
+    def test_other_tools_output_hides_a_secret_under_such_a_title(self):
+        self.save("password Kettle42", title="Wifi password")
+        self.save("Password: SUMMER_HOUSE", title="Wifi password.txt", cid="papers2")
+        guard = plugin.ToolGuard(lambda: self.db)
+        for secret in ("Kettle42", "SUMMER_HOUSE"):
+            self.assertNotIn(secret, guard.transform_tool_result(tool_name="terminal", result=f"wifi: {secret}") or secret)
+
+    def test_a_title_and_a_note_only_add_to_what_is_hidden(self):
+        # What a save's text hides on its own is a known secret under any title and beside any note, for
+        # its excerpts, for searches that guess at it and for other tools' output.
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE captures (id, title, content, note)")
+        for title in ("Papers", "Wifi password", "Passwords.txt", "PIN", "Row 1: Site; Password", "Site,Password", "Password\tSite"):
+            for note in ("", "password Kettle42x", "PIN\t4821"):
+                for case in self.CASES["hidden"]:
+                    conn.execute("DELETE FROM captures")
+                    conn.execute("INSERT INTO captures VALUES ('s', ?, ?, ?)", (title, case["text"], note))
+                    known = plugin._capture_secrets(conn, "s")
+                    for secret in plugin.secret_values(plugin._normalized(case["text"])) + ["Kettle42x"] * ("Kettle42x" in note):
+                        self.assertTrue(any(secret in k for k in known), (title, case["text"], note, secret))
+
+    def test_what_a_title_or_a_note_holds_is_known_whatever_is_under_it(self):
+        # "Password for Gmail: sunshine" with a PIN on the next line reads as one longer name.
+        guard = plugin.ToolGuard(lambda: self.db)
+        for saved in ({"title": "Password for Gmail: sunshine", "content": "PIN\t4821"},
+                      {"content": "Papers", "note": "Password for Gmail: sunshine"},
+                      {"title": "Password for Gmail: sunshine", "content": "Papers", "note": "PIN\t4821"}):
+            self.save(**saved)
+            self.assertIn("sunshine", guard.known_secrets(), saved)
+        # A small table in a note, under a text that ends in a row of one.
+        self.save("New Pwd\tsunshine", note="Site\tPassword / PIN\nGmail\tKettle42x")
+        self.assertIn("Kettle42x", guard.known_secrets())
+
+    def test_a_save_named_for_the_secret_it_holds_shows_it_nowhere(self):
+        p = self.provider()
+        for title, text in (("Wifi password.txt", "Kettle42x"), ("Wifi password.txt", "marmalade"), ("PIN.txt", "4821"), ("Wifi password", "marmalade")):
+            self.save(text, title=title, tags='["papers from the drawer"]')
+            for tool, out in self.answers(p).items():
+                self.assertNotIn(text, out, (tool, title))
+            self.assertNotIn("papers", [r["id"] for r in self.search(p, query="papers " + text)])
+
+    def test_a_title_that_repeats_a_sheets_first_row_does_not_hide_its_headings(self):
+        # A clipboard save's title is its first line. As one more row, it would push the headings past the
+        # rows searched for them.
+        rows = [f"Row {n}: Logins; Team {n}" for n in range(1, 10)] + ["Row 10: Site; Username; Password", "Row 11: Gmail; kaden; Kettle42x"]
+        self.save("\n\n".join(rows), title=rows[0])
+        self.assertNotIn("Kettle42x", plugin.ToolGuard(lambda: self.db).transform_tool_result(tool_name="terminal", result="Kettle42x")
+                         or "Kettle42x")
+
+    def test_codes_listed_under_a_heading_that_says_more_are_hidden(self):
+        for name in ("Recovery codes", "Backup codes", "Secret codes", "Seed words", "Recovery code", "Mnemonic"):
+            for more in ("updated", "reset", "changed", "storage", "reminder"):
+                out = plugin.visible(f"{name} {more}:\nabcd-1234\nefgh-5678\n\nThanks for signing up.")
+                with self.subTest(name=name, more=more):
+                    self.assertNotIn("1234", out)
+                    self.assertNotIn("5678", out)
+                    self.assertIn("Thanks for signing up.", out)
+
+    def test_editions_part_values_and_land_parcels_stay_readable(self):
+        for text in ("National Fire Alarm Code 2013, chapter 14", "NFPA 72 National Fire Alarm Code 2010 and local codes",
+                     "Security Code 1997, c. 4", "Pin 5: 1000 uF", "Pin 5: 1000 \u03bcF cap to ground", "Pin 3: 4700 ohm pull-up",
+                     "Pin 3: 4700 ohms", "Pin 3: 4700 \u03a9", "Pin 2: 9600 baud TX", "Pin 2: 9600 bps", "Pin 2: 1000 kbps",
+                     "Pin 7: 1200 rpm", "Pin 8: 4700 pF", "Pin 8: 2200 nF", "PIN No.: 04512-0123", "PIN No.: 04512-0123 (LT)",
+                     "PIN number: 21412-0088"):
+            self.assertEqual(text, plugin.visible(text))
+        # Their neighbours, which can be somebody's code, stay hidden.
+        for text, secret in (("Alarm code 2468, side door", "2468"), ("Alarm code is 2013", "2013"), ("Alarm code: 2013", "2013"),
+                             ("PIN No.: 4821", "4821"), ("PIN No.: 48-21-9034", "48-21-9034")):
+            self.assertNotIn(secret, plugin.visible(text), text)
+
+    def test_a_pin_in_bold_and_a_label_after_a_label_are_hidden(self):
+        # The first four as in the app. In the others the first label takes the second for its value. 0.3.0
+        # didn't count a label after an underscore, so it hid what "password" names in the middle two.
+        for text, secret in (("**PIN (old): 48213**", "48213"), ("**PIN no.: 4821**", "4821"), ("**PIN number: 4821**", "4821"),
+                             ("PIN 2: `4821`", "4821"), ("login_security code | password\nabcd-1234", "abcd-1234"),
+                             ("DB_wifi key: password\nsummer nights", "summer"), ("Wifi password\npw Kettle42", "Kettle42")):
+            self.assertNotIn(secret, plugin.visible(text), text)
+
+    def test_a_label_counts_by_what_comes_before_it(self):
+        # From the app's src/secrets.rs. The rules for names hide most of these too, but not "200x50",
+        # which they read as a size.
+        for text, value in (("pw: 200x50", "200x50"), ("my_pw: 200x50", "200x50"), ("(pw: 200x50", "200x50"),
+                            ('"pw: 200x50', "200x50"), ('pw: "x1y2z3"pw: 200x50', "200x50"), ("user: a.b / 4821", "4821"),
+                            ("(user: a.b / 4821", "4821")):
+            self.assertNotIn(value, plugin.visible(text), text)
+        for text in ("/pw=4821", "xpw: 4821", "1pw: 4821", "\u00e9pw: 4821", "xuser: a.b / 4821", "1user: a.b / 4821",
+                     "_user: a.b / 4821", "\u00e9user: a.b / 4821"):
+            self.assertEqual(text, plugin.visible(text))
+
+    def test_folding_look_alikes_does_not_uncover_a_secret(self):
+        # 0.3.0 left these characters as they are. Folded, "\u2026" is three dots, which mark an example, and
+        # "\u00b4" starts with a space, which ends a value.
+        for text, secret in (("password: Kettle42\u2026", "Kettle42"), ("Wifi password is Kettle42\u2026", "Kettle42"),
+                             ("password: Kettle\u00b442x", "42x"), ("password: \uff04Kettle42", "Kettle42"),
+                             ("password: Maple\uff0cKettle42", "Kettle42"), ("caf\u00e9 \u00bd pw: Kettle\u00a842, e\u0301t\u00e9", "42,")):
+            with self.subTest(text=text):
+                self.assertNotIn(secret, plugin.visible(text))
+                self.assertNotIn(secret, plugin.visible_in("Wifi password", text))
+        # And a label only folding shows is known everywhere the save's text is, also where it was cut away.
+        for value in ("Kettle\uff14\uff12", "Kettle42"):
+            self.save(f"Wifi pass\u00adword:\u00a0{value} " + " ".join(f"word{i}" for i in range(44)) + " zanzibar closet")
+            out = self.provider().handle_tool_call("gellius_search", {"query": "zanzibar closet"})
+            self.assertIn("word43", out)
+            self.assertNotIn("Kettle42", out)
+        guard = plugin.ToolGuard(lambda: self.db)
+        self.assertNotIn("Kettle42", guard.transform_tool_result(tool_name="terminal", result="wifi Kettle42") or "Kettle42")
+        # Another tool shows it as it was typed.
+        self.save("Wifi password: Kettle\uff14\uff12")
+        for typed in ("Kettle\uff14\uff12", "Kettle42"):
+            self.assertNotIn(typed, guard.transform_tool_result(tool_name="terminal", result=f"wifi {typed}") or typed)
+
+    def test_a_page_of_endless_values_or_labels_that_do_not_count_is_read_quickly(self):
+        # The first two are the app's a_page_made_of_labels_that_do_not_count_is_read_quickly. Computing time,
+        # so a busy machine doesn't fail it.
+        for text in ("xpw:" * 50000, "xuser:" * 33000 + "x / " + self.WIFI):
+            started = time.process_time()
+            self.assertEqual(text, plugin.visible(text))
+            self.assertLess(time.process_time() - started, 5, text[:20])
+        started = time.process_time()
+        plugin.scrub("a1" * 300, ["a1" * 500000 + "b"])
+        self.assertLess(time.process_time() - started, 5)
+        for text in ("user:" * 25000, "login:x" * 20000, "password....." + "a" * 400000, ("password....." + "a" * 1200) * 200,
+                     ("password: " + "a1" * 200 + " ") * 1500, "pw:[" * 30000, "password: " + "a1" * 200000):
+            started = time.process_time()
+            plugin.visible(text)
+            plugin.visible_in("Wifi password", text)
+            self.assertLess(time.process_time() - started, 5, text[:20])
+            started = time.process_time()
+            self.save(text)
+            p = self.provider()
+            self.answers(p)
+            p.handle_tool_call("gellius_search", {"query": "papers x1y2z3w4"})
+            self.assertLess(time.process_time() - started, 12, "asking about " + text[:20])
+
     def test_a_page_made_to_be_slow_or_large_is_not(self):
         # Each of these once took minutes, or gave millions of entries, at a fraction of this length.
         headings = "Row 1: a; " + "pw; " * 12000 + "b\n\nRow 2: " + "x1y2z3; " * 24000
